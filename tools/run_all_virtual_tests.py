@@ -41,6 +41,10 @@ SUITES = [
     ("virtual_test_v924.py", "v9.24游戏内旅行: zone变化检测/travel_follow自动跟随/原生API/开关/防伪造"),
     ("virtual_test_v925.py", "v9.25旅行代次: 连续旅行定时器竞态(集中取消+代次守卫)"),
     ("virtual_test_api_shape.py", "API形状校验: 反编译pyc名单比对+源码静态扫描(防虚拟绿/游戏炸)"),
+    ("virtual_test_v930.py", "v9.30修复波: 安全S-1..S-8/网络N-3..N-8/D-1/H-1..H-8/启动器AST校验"),
+    ("virtual_test_v940.py", "v9.40房间2.0: 权限体系/观战者隔离/120s席位保留/房间列表/设置持久化"),
+    ("virtual_test_v950.py", "v9.50 Mod同步: 清单扫描比对/分块暂存/SHA256校验/开局阻断/apply_staged_mods"),
+    ("virtual_test_v980.py", "v9.80网络性能: 真QoS低优合批/N-9绝对坐标纠正/zlib压缩/增量world_snapshot"),
 ]
 
 

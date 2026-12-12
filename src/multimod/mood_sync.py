@@ -112,7 +112,10 @@ def _mood_loop():
     while _mood_sync_running:
         try:
             mood = _get_my_mood()
-            if mood is not None and network._client_socket is not None:
+            can_send = (network._is_host and len(network._clients) > 0) or (
+                not network._is_host and network._client_socket is not None
+            )
+            if mood is not None and can_send:
                 mood_key = "{}:{}".format(mood[0], round(mood[1] or 0, 1))
                 if mood_key != _last_broadcast_mood:
                     _last_broadcast_mood = mood_key

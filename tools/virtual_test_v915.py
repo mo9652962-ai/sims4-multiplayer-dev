@@ -28,6 +28,7 @@ sys.modules['autonomy.settings'] = type('settings', (), {})
 sys.modules['sims4.resources'] = type('resources', (), {})
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+os.environ["SIMSYNC_ALLOW_SELF"] = "1"
 from multimod import network
 
 pc = fc = 0
@@ -42,6 +43,7 @@ def check(name, cond, note=""):
 network._log = lambda msg: None
 network._notify = lambda msg: None
 network._ensure_alarm = lambda: None
+_ORIG_SEND_JSON = network._send_json
 
 from multimod import lobby
 class Net:
@@ -144,6 +146,11 @@ check('20 次随机损坏全部检测', ok_detect)
 print()
 print('[C] 真实 TCP CRC 闭环')
 TEST_PORT = 19415
+lobby.network = network
+network._send_json = _ORIG_SEND_JSON
+network._clients.clear()
+network._hmac_keys.clear()
+network._conn_nonces.clear()
 network._is_host = True
 network._my_player_id = 0
 t1 = threading.Thread(target=network._server_thread, args=(TEST_PORT,), daemon=True)
@@ -152,15 +159,19 @@ time.sleep(1.0)
 network._is_host = False
 t2 = threading.Thread(target=network._client_thread, args=('127.0.0.1', TEST_PORT), daemon=True)
 t2.start()
-time.sleep(1.5)
+time.sleep(1.2)
 ok_conn = network._client_socket is not None
 check('client 连接成功', ok_conn)
 
 if ok_conn:
-    # C1: 正常消息 → 对端收到
-    network._send_json = _real_send
+    # C1: 完成 hello -> welcome 双向握手后发正常消息（使用真实 _send_json 以带会话 HMAC）
+    network._send_json = _ORIG_SEND_JSON
     network._is_host = True
-    network._process_incoming()  # 消费 welcome
+    network._process_incoming()  # host 消费 hello 并回 welcome
+    time.sleep(0.3)
+    network._is_host = False
+    network._process_incoming()  # client 消费 welcome 并派生会话密钥
+    time.sleep(0.2)
     from multimod import lobby as lb
     lb._chat_history = []
     network._is_host = False
@@ -177,7 +188,8 @@ if ok_conn:
     if sock is not None:
         bad_data = pickle.dumps({"type": "chat", "from": "bad", "text": "坏帧"})
         bad_crc = (binascii.crc32(bad_data) & 0xffffffff) ^ 0x2A  # 故意错
-        sock.sendall(pack('>QI', len(bad_data), bad_crc) + b'\x00' * 32)
+        sig = network._sign_frame(bad_data, network._hmac_keys.get(1))
+        sock.sendall(pack('>QI', len(bad_data), bad_crc) + sig)
         sock.sendall(bad_data)
         time.sleep(0.5)
         network._process_incoming()

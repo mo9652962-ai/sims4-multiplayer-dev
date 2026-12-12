@@ -45,7 +45,8 @@ network._ensure_alarm = lambda: None
 network._check_launcher_cmd = lambda: None
 network._process_alarm_callback = lambda *a: None
 def drain():
-    network._process_incoming()
+    while not network._incoming_queue.empty():
+        network._process_incoming()
 
 # v9.15: 状态文件指向测试目录（避免污染真实 Mods 路径/依赖残留文件）
 STATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mp_state_v93.json")
@@ -74,15 +75,16 @@ for i in range(100):
         c = _s.socket(_s.AF_INET, _s.SOCK_STREAM)
         c.settimeout(3)
         c.connect(('127.0.0.1', PORT_A))
-        # 手工帧发送（模拟协议）
-        def send_frame(sock, obj):
-            # v9.15: 12 字节头（8长度+4CRC）
+        def send_frame(sock, obj, key=None):
             data = pickle.dumps(obj)
             crc = binascii.crc32(data) & 0xffffffff
-            sock.sendall(struct.pack('>QI', len(data), crc) + b'\x00' * 32 + data)
+            sig = network._sign_frame(data, key)
+            sock.sendall(struct.pack('>QI', len(data), crc) + sig + data)
+        c_nonce = "v93_nonce_{}".format(i).encode()
         send_frame(c, {"type": "hello", "name": "测试{}".format(i), "password": "",
-                       "proto_version": network.PROTO_VERSION})  # v9.15: 带协议版本
-        # 收 welcome
+                       "client_nonce": c_nonce.decode(),
+                       "proto_version": network.PROTO_VERSION})
+        # 收 welcome（拿 host_nonce）
         buf = b""
         got = None
         deadline = time.time() + 3
@@ -93,14 +95,18 @@ for i in range(100):
                 buf += chunk
                 while len(buf) >= 44:
                     (fl, fcr) = struct.unpack('>QI', buf[:12])
-                    if len(buf) < 12 + fl: break
+                    if len(buf) < 44 + fl: break
                     if fcr != (binascii.crc32(buf[44:44+fl]) & 0xffffffff): break
                     frame = buf[44:44+fl]; buf = buf[44+fl:]
                     got = pickle.loads(frame)
             except Exception: break
+        # host 消费 hello 并派生 key 后再发加密消息
+        drain()
+        h_nonce = (got.get("host_nonce", "") if isinstance(got, dict) else "").encode()
+        sess_key = network._derive_hmac_key("", c_nonce, h_nonce) if h_nonce else None
         # 发聊天 + 位置
-        send_frame(c, {"type": "chat", "from": "测试{}".format(i), "text": "消息{}".format(i)})
-        send_frame(c, {"type": "sim_pos", "sim_id": 1000+i, "delta": [0.1, 0, 0], "abs": None, "seq": i})
+        send_frame(c, {"type": "chat", "from": "测试{}".format(i), "text": "消息{}".format(i)}, sess_key)
+        send_frame(c, {"type": "sim_pos", "sim_id": 1000+i, "delta": [0.1, 0, 0], "abs": None, "seq": i}, sess_key)
         time.sleep(0.02)
         c.close()
         ok_loops += 1

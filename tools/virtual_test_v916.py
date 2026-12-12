@@ -28,6 +28,7 @@ sys.modules['autonomy.settings'] = type('settings', (), {})
 sys.modules['sims4.resources'] = type('resources', (), {})
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+os.environ["SIMSYNC_ALLOW_SELF"] = "1"
 from multimod import network
 
 pc = fc = 0

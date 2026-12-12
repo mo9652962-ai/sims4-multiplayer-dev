@@ -1,24 +1,18 @@
 # -*- coding: utf-8 -*-
-"""Sims4Multiplayer v9.18 - 启动器房间协议层（独立于游戏）
-
-百轮研究（2026-08-05，47 查询）确认:
-- S4MP 官方流程 = 启动器建房 → 房间码 → 加入 → 存档同步 → Start Game → 进游戏
-- EOS Lobby/Session 分离: Lobby = 预游戏聚集（启动器房间），Session = 游戏内
-- Nakama all_ready 模式: 全员 ready 才允许开始
-- SaveSync: 先同步存档再开始游玩
-
-架构: 房主启动器开 TCP 房间服务（默认 7660），加入者连接。
-      房间阶段（准备/存档同步）全部在启动器完成，**不启动游戏**；
-      点"开始游戏"后双方启动器才拉起游戏，mod 读配置自动连接（7655）。
+"""Sims4Multiplayer - 启动器房间协议层（独立于游戏，v9.80）
 
 协议（JSON 行分隔）:
-  C→H: {"type":"join","name":...,"room_code":...}
+  C→H: {"type":"join","name":...,"room_code":...,"role":2}
   H→C: {"type":"joined","player_id":N,"members":[...],"host":...}
   C→H: {"type":"ready","ready":bool}
-  H→ALL: {"type":"members","members":[...]}      # 状态广播
+  C→H: {"type":"spectator_join","spectator":bool}
+  H→ALL: {"type":"perm_grant","player_id":N,"role":1|2|3}
+  H→ALL: {"type":"members","members":[...],"generation":N}
   H→C: {"type":"save_sync_start","filename":...,"size":N}
   H→C: {"type":"save_chunk","index":i,"total":n,"data":base64}
+  C→H: {"type":"save_resend_req","missing":[...],"total":n}
   H→ALL: {"type":"save_sync_done","sha256":...}
+  C↔H: {"type":"mods_manifest_req"/"mods_manifest"/"mods_mismatch"}
   H→ALL: {"type":"start_game","host_ip":...,"game_port":...,"save_name":...}
   C→H: {"type":"leave"}
 """
@@ -28,9 +22,36 @@ import hmac
 import json
 import os
 import random
+import re
 import socket
 import threading
 import time
+
+try:
+    from src.multimod.v10_data_structures import (
+        ROLE_HOST,
+        ROLE_SUBHOST,
+        ROLE_MEMBER,
+        ROLE_SPECTATOR,
+        RoomListEntry,
+    )
+except Exception:
+    try:
+        from docs.v10_data_structures import (
+            ROLE_HOST,
+            ROLE_SUBHOST,
+            ROLE_MEMBER,
+            ROLE_SPECTATOR,
+            RoomListEntry,
+        )
+    except Exception:
+        ROLE_HOST = 0
+        ROLE_SUBHOST = 1
+        ROLE_MEMBER = 2
+        ROLE_SPECTATOR = 3
+        RoomListEntry = None
+
+_SAFE_SAVE_RE = re.compile(r"^[A-Za-z0-9_.\-]+\.save$")
 
 ROOM_PORT = 7660
 ROOM_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -71,14 +92,20 @@ def _recv_line(sock, buf):
 class RoomServer:
     """房主启动器内的 TCP 房间服务"""
 
-    def __init__(self, host_name="房主", room_code=None, port=ROOM_PORT, password=""):
+    def __init__(self, host_name="房主", room_code=None, port=ROOM_PORT, password="",
+                 max_players=8, mods_hash=""):
         self.host_name = host_name
         self.room_code = room_code or gen_room_code()
         self.port = port
         self.password = password  # v9.18: 房间密码（空=公开）
+        self.max_players = max_players
+        self.mods_hash = mods_hash
         self.state = ROOM_WAITING
+        self._generation = 0
         self.members = {0: {"player_id": 0, "name": host_name, "ready": False,
-                            "ip": "127.0.0.1", "is_host": True}}
+                            "ip": "127.0.0.1", "is_host": True, "role": ROLE_HOST,
+                            "mods_ok": True}}
+        self._reserved_seats = {}  # name -> {ready, role, expire_ts}
         self._clients = {}  # player_id -> sock
         self._client_locks = {}  # player_id -> Lock（v9.19: 防并发写 TCP 错乱）
         self._udp_sock = None  # v9.19: UDP 发现 socket（stop 时主动关）
@@ -88,6 +115,17 @@ class RoomServer:
         self._next_pid = 1
         self._callbacks = {}  # event -> fn(data)
         self._running = False
+        self._last_save_cache = None  # v9.30 A-23: 保存最近一次发送的存档字节/元信息供重传
+
+    def snapshot(self):
+        """v9.30 A-19: 线程安全读取房间状态快照。"""
+        with self._lock:
+            return {
+                "members": [dict(m) for m in self.members.values()],
+                "state": self.state,
+                "room_code": self.room_code,
+                "generation": self._generation,
+            }
 
     # ---------------- 生命周期 ----------------
     def start(self):
@@ -168,13 +206,21 @@ class RoomServer:
         except Exception:
             pass
         finally:
-            # 清理断开的客户端（v9.19: 连带删除发送锁）
+            # 清理断开的客户端（v9.19: 连带删除发送锁；v9.40: 保留席位 120s）
             with self._lock:
                 for pid, sock in list(self._clients.items()):
                     if sock is conn:
                         del self._clients[pid]
                         self._client_locks.pop(pid, None)
-                        self.members.pop(pid, None)
+                        removed = self.members.pop(pid, None)
+                        if removed and removed.get("name"):
+                            self._reserved_seats[removed["name"]] = {
+                                "ready": bool(removed.get("ready")),
+                                "role": int(removed.get("role", ROLE_MEMBER)),
+                                "mods_ok": removed.get("mods_ok"),
+                                "expire_ts": time.time() + 120.0,
+                            }
+                        self._generation += 1
                         break
             self._broadcast_members()
             self._emit("client_left")
@@ -182,49 +228,132 @@ class RoomServer:
     def _dispatch(self, conn, msg):
         mtype = msg.get("type")
         if mtype == "join":
-            # v9.19: 重复 join 拒绝（防幽灵成员）
             if self._pid_of(conn) is not None:
                 self._send(conn, {"type": "join_rejected", "reason": "重复加入"})
                 return
-            # v9.19: 非 waiting/ready 状态拒绝加入（防中途扰乱同步）
-            if self.state not in (ROOM_WAITING, ROOM_READY):
-                self._send(conn, {"type": "join_rejected", "reason": "游戏已在同步或进行中"})
-                return
-            name = str(msg.get("name", "玩家"))[:16]
+            name = str(msg.get("name", "玩家")).strip()[:16] or "玩家"
             code = str(msg.get("room_code", "")).upper()
-            if code and code != self.room_code:
+            # v9.30 A-14: 房间码必填，优先于状态机检查，避免状态泄露给错码请求
+            if code != self.room_code:
                 self._send(conn, {"type": "join_rejected", "reason": "房间码错误"})
                 return
-            # v9.18: 密码验证（v9.19: hmac.compare_digest 恒定时间比对防时序攻击）
             if self.password and not hmac.compare_digest(
                     str(msg.get("password", "")), self.password):
                 self._send(conn, {"type": "join_rejected", "reason": "房间密码错误"})
                 return
+            role = ROLE_SPECTATOR if msg.get("spectator") else int(msg.get("role", ROLE_MEMBER))
+            if role not in (ROLE_MEMBER, ROLE_SPECTATOR):
+                role = ROLE_MEMBER
+            if self.state not in (ROOM_WAITING, ROOM_READY) and role != ROLE_SPECTATOR:
+                self._send(conn, {"type": "join_rejected", "reason": "游戏已在同步或进行中"})
+                return
             with self._lock:
+                if len(self.members) >= self.max_players:
+                    self._send(conn, {"type": "join_rejected", "reason": "房间已满"})
+                    return
                 pid = self._next_pid
                 self._next_pid += 1
                 self._clients[pid] = conn
                 self._client_locks[pid] = threading.Lock()
-                self.members[pid] = {"player_id": pid, "name": name, "ready": False,
-                                     "ip": str(msg.get("ip", "")), "is_host": False}
+                # v9.40: 检查 120s 席位保留
+                res = self._reserved_seats.pop(name, None)
+                restored_ready = False
+                if res and res.get("expire_ts", 0) > time.time():
+                    restored_ready = bool(res.get("ready", False))
+                    if role != ROLE_SPECTATOR:
+                        role = int(res.get("role", ROLE_MEMBER))
+                self.members[pid] = {
+                    "player_id": pid, "name": name, "ready": restored_ready,
+                    "ip": str(msg.get("ip", "")), "is_host": False,
+                    "role": role, "mods_ok": res.get("mods_ok") if res else None,
+                }
+                self._generation += 1
             self._send(conn, {"type": "joined", "player_id": pid,
-                              "members": list(self.members.values()),
-                              "room_code": self.room_code, "state": self.state})
+                              "members": self.snapshot()["members"],
+                              "room_code": self.room_code, "state": self.state,
+                              "generation": self._generation, "role": role})
+            self._update_state()
             self._broadcast_members()
-            self._emit("member_joined", {"player_id": pid, "name": name})
+            self._emit("member_joined", {"player_id": pid, "name": name, "role": role})
         elif mtype == "ready":
             pid = self._pid_of(conn)
             if pid is None:
                 return
             with self._lock:
-                if pid in self.members:
+                if pid in self.members and int(self.members[pid].get("role", ROLE_MEMBER)) != ROLE_SPECTATOR:
                     self.members[pid]["ready"] = bool(msg.get("ready", True))
+                    self._generation += 1
             self._update_state()
             self._broadcast_members()
+        elif mtype == "spectator_join":
+            pid = self._pid_of(conn)
+            if pid is None:
+                return
+            with self._lock:
+                if pid in self.members:
+                    self.members[pid]["role"] = ROLE_SPECTATOR if msg.get("spectator", True) else ROLE_MEMBER
+                    self._generation += 1
+            self._update_state()
+            self._broadcast_members()
+        elif mtype == "perm_grant":
+            pid = self._pid_of(conn)
+            # 只有房主(内部调用)或当前不支持客机发 perm_grant
+            if pid is not None:
+                return
+        elif mtype == "mods_mismatch":
+            pid = self._pid_of(conn)
+            if pid is None:
+                return
+            is_ok = not (msg.get("missing") or msg.get("extra") or msg.get("different"))
+            with self._lock:
+                if pid in self.members:
+                    self.members[pid]["mods_ok"] = is_ok
+                    self._generation += 1
+            self._broadcast_members()
+        elif mtype == "save_resend_req":
+            # v9.30 A-23: 重发缺失存档块 + 补发 save_sync_done
+            pid = self._pid_of(conn)
+            cache = self._last_save_cache
+            if pid is None or not cache:
+                return
+            raw = cache["raw"]
+            total = cache["total"]
+            for idx in msg.get("missing", []):
+                try:
+                    i = int(idx)
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= i < total:
+                    chunk = raw[i * SAVE_CHUNK_SIZE:(i + 1) * SAVE_CHUNK_SIZE]
+                    self._send(conn, {
+                        "type": "save_chunk", "index": i, "total": total,
+                        "data": base64.b64encode(chunk).decode("ascii"),
+                    }, pid)
+            self._send(conn, {"type": "save_sync_done", "sha256": cache["sha"],
+                              "filename": cache["filename"]}, pid)
         elif mtype == "save_sync_ack":
             self._emit("save_ack")
         elif mtype == "leave":
+            pid = self._pid_of(conn)
+            with self._lock:
+                m = self.members.get(pid) if pid is not None else None
+                if m and m.get("name"):
+                    self._reserved_seats.pop(m["name"], None)
             self._send(conn, {"type": "left"})
+
+    def grant_role(self, pid, role):
+        """v9.40: 房主变更成员角色权限（1=副房主 / 2=成员 / 3=观战）。"""
+        if pid == 0 or role not in (ROLE_SUBHOST, ROLE_MEMBER, ROLE_SPECTATOR):
+            return False
+        with self._lock:
+            if pid not in self.members:
+                return False
+            self.members[pid]["role"] = role
+            self._generation += 1
+        self.broadcast({"type": "perm_grant", "player_id": pid, "role": role})
+        self._update_state()
+        self._broadcast_members()
+        return True
 
     def _pid_of(self, conn):
         with self._lock:
@@ -234,11 +363,15 @@ class RoomServer:
         return None
 
     def _update_state(self):
-        """全员 ready → ROOM_READY（v9.19: 房主必须 ready + 单人房间可自测）"""
+        """全员 ready → ROOM_READY（v9.30 A-26: syncing/synced/launching 期间不覆写状态）。"""
         with self._lock:
+            if self.state in (ROOM_SYNCING, ROOM_SYNCED, ROOM_LAUNCHING):
+                return
             host_ready = self.members.get(0, {}).get("ready", False)
-            non_host = [m for pid, m in self.members.items() if not m.get("is_host")]
-            # 房主必须准备；若有其他成员，其他成员也必须全部准备
+            non_host = [
+                m for m in self.members.values()
+                if not m.get("is_host") and int(m.get("role", ROLE_MEMBER)) != ROLE_SPECTATOR
+            ]
             if host_ready and (len(non_host) == 0 or all(m.get("ready") for m in non_host)):
                 self.state = ROOM_READY
             else:
@@ -272,18 +405,22 @@ class RoomServer:
             self._send(sock, msg, pid)
 
     def _broadcast_members(self):
-        self.broadcast({"type": "members", "members": list(self.members.values()),
-                        "state": self.state})
+        snap = self.snapshot()
+        self.broadcast({"type": "members", "members": snap["members"],
+                        "state": snap["state"], "generation": snap["generation"]})
 
     # ---------------- 房间操作（host 侧调用） ----------------
     def host_set_ready(self, ready=True):
         with self._lock:
             self.members[0]["ready"] = bool(ready)
+            self._generation += 1
         self._update_state()
         self._broadcast_members()
 
-    def host_start_save_sync(self, filepath, filename):
-        """host 把存档分块发给所有客户端"""
+    def host_start_save_sync(self, filepath, filename, progress_cb=None):
+        """host 把存档分块发给所有客户端（v9.30 A-9/A-23/A-25: 进度回调 + 重传缓存 + 成员检查）"""
+        if not self._clients:
+            return False, "无成员，无需同步"
         if self.state not in (ROOM_READY, ROOM_SYNCING, ROOM_SYNCED):
             return False, "需全员准备后才可同步存档"
         try:
@@ -292,9 +429,10 @@ class RoomServer:
         except Exception as e:
             return False, "读取存档失败: {}".format(e)
         sha = hashlib.sha256(raw).hexdigest()
+        total = max(1, (len(raw) + SAVE_CHUNK_SIZE - 1) // SAVE_CHUNK_SIZE)
+        self._last_save_cache = {"raw": raw, "sha": sha, "filename": filename, "total": total}
         self.state = ROOM_SYNCING
         self._broadcast_members()
-        total = (len(raw) + SAVE_CHUNK_SIZE - 1) // SAVE_CHUNK_SIZE
         self.broadcast({"type": "save_sync_start", "filename": filename,
                         "size": len(raw), "total": total, "sha256": sha})
         for i in range(total):
@@ -302,6 +440,11 @@ class RoomServer:
             b64 = base64.b64encode(chunk).decode("ascii")
             self.broadcast({"type": "save_chunk", "index": i, "total": total,
                             "data": b64})
+            if progress_cb is not None:
+                try:
+                    progress_cb(i + 1, total)
+                except Exception:
+                    pass
             time.sleep(0.01)  # 防 TCP 拥塞
         self.broadcast({"type": "save_sync_done", "sha256": sha, "filename": filename})
         self.state = ROOM_SYNCED
@@ -346,12 +489,14 @@ class RoomServer:
 class RoomClient:
     """加入者连接房主启动器"""
 
-    def __init__(self, host_ip, port=ROOM_PORT, name="玩家", room_code="", password=""):
+    def __init__(self, host_ip, port=ROOM_PORT, name="玩家", room_code="", password="", spectator=False):
         self.host_ip = host_ip
         self.port = port
         self.name = name
         self.room_code = room_code
         self.password = password  # v9.18
+        self.spectator = bool(spectator)
+        self.role = ROLE_SPECTATOR if self.spectator else ROLE_MEMBER
         self.player_id = -1
         self.members = []
         self.state = ROOM_WAITING
@@ -362,6 +507,8 @@ class RoomClient:
         self._recv_buf = b""
         self._save_file = None
         self._save_chunks = {}
+        self._save_done_pending = False
+        self._save_resend_retries = 0
         self._running = False
 
     def on(self, event, fn):
@@ -388,7 +535,7 @@ class RoomClient:
             self._thread.start()
             # 发 join
             msg = {"type": "join", "name": self.name, "room_code": self.room_code,
-                   "ip": self._local_ip()}
+                   "ip": self._local_ip(), "role": self.role, "spectator": self.spectator}
             if self.password:
                 msg["password"] = self.password
             self._send(msg)
@@ -445,6 +592,7 @@ class RoomClient:
             self.player_id = int(msg.get("player_id", 1))
             self.members = msg.get("members", [])
             self.state = msg.get("state", ROOM_WAITING)
+            self.role = int(msg.get("role", self.role))
             self._emit("joined", msg)
         elif mtype == "join_rejected":
             self._emit("rejected", {"reason": msg.get("reason", "")})
@@ -452,8 +600,14 @@ class RoomClient:
             self.members = msg.get("members", [])
             self.state = msg.get("state", self.state)
             self._emit("members", msg)
+        elif mtype == "perm_grant":
+            if int(msg.get("player_id", -1)) == self.player_id:
+                self.role = int(msg.get("role", self.role))
+            self._emit("perm_grant", msg)
         elif mtype == "save_sync_start":
             self._save_chunks = {}
+            self._save_done_pending = False
+            self._save_resend_retries = 0
             self._save_meta = {"filename": msg.get("filename", "save"), "total": int(msg.get("total", 0)),
                                "sha256": msg.get("sha256", ""), "size": int(msg.get("size", 0))}
             self._emit("save_start", msg)
@@ -461,7 +615,6 @@ class RoomClient:
             idx = int(msg.get("index", -1))
             data = msg.get("data", "")
             total = int(msg.get("total", 0))
-            # v9.19: 边界校验（防非法 index 导致提前组装/错位）
             if 0 <= idx < total:
                 try:
                     self._save_chunks[idx] = base64.b64decode(data)
@@ -470,7 +623,23 @@ class RoomClient:
             if total > 0 and len(self._save_chunks) == total:
                 if set(self._save_chunks.keys()) == set(range(total)):
                     self._assemble_save()
+                    if self._save_done_pending:
+                        self._save_done_pending = False
+                        self._emit("save_done", msg)
         elif mtype == "save_sync_done":
+            # v9.30 A-23: 兜底完整性自检，缺块请求重传
+            meta = getattr(self, "_save_meta", {})
+            total = int(meta.get("total", 0) or 0)
+            if total > 0 and len(self._save_chunks) < total:
+                missing = sorted(set(range(total)) - set(self._save_chunks.keys()))
+                if self._save_resend_retries < 3:
+                    self._save_resend_retries += 1
+                    self._save_done_pending = True
+                    self._send({"type": "save_resend_req", "missing": missing, "total": total})
+                    return
+                self._emit("save_error", {"reason": "存档块缺失，接收失败"})
+                return
+            self._save_done_pending = False
             self._emit("save_done", msg)
         elif mtype == "start_game":
             self._emit("game_start", msg)
@@ -479,7 +648,6 @@ class RoomClient:
 
     def _assemble_save(self):
         meta = getattr(self, "_save_meta", {})
-        total = meta.get("total", 0)
         raw = b"".join(self._save_chunks[i] for i in sorted(self._save_chunks.keys()) if i in self._save_chunks)
         sha = hashlib.sha256(raw).hexdigest()
         if meta.get("sha256") and sha != meta.get("sha256"):
@@ -494,20 +662,25 @@ class RoomClient:
         self._send({"type": "ready", "ready": ready})
 
     def save_to(self, saves_dir):
-        """把收到的存档写入 Saves 目录（v9.19: 防路径遍历——只取 basename + .save 白名单）"""
+        """把收到的存档写入 Saves 目录（v9.30 A-24: 严格白名单 + realpath 守卫）"""
         if self._save_file is None:
             return False, "无存档数据"
         try:
             os.makedirs(saves_dir, exist_ok=True)
             raw_name = getattr(self, "_save_meta", {}).get("filename", "")
-            safe_name = os.path.basename(raw_name.replace("\\", "/"))
-            if not safe_name.endswith(".save") or ".." in safe_name:
-                safe_name = "Slot_00000001.save"
-            path = os.path.join(saves_dir, safe_name)
+            base = os.path.basename(str(raw_name).replace("\\", "/"))
+            if not _SAFE_SAVE_RE.match(base) or ".." in str(raw_name):
+                base = "Slot_00000001.save"
+            path = os.path.join(saves_dir, base)
+            saves_real = os.path.realpath(saves_dir)
+            if not os.path.realpath(path).startswith(saves_real + os.sep):
+                return False, "非法存档路径"
             if os.path.exists(path):
                 os.replace(path, path + ".bak")
-            with open(path, "wb") as f:
+            tmp = path + ".tmp"
+            with open(tmp, "wb") as f:
                 f.write(self._save_file)
+            os.replace(tmp, path)
             return True, path
         except Exception as e:
             return False, str(e)
@@ -564,11 +737,16 @@ def _start_discovery_listener(room_server, host_name, room_code, port=DISCOVERY_
                 try:
                     data, addr = sock.recvfrom(1024)
                     if data == DISCOVERY_MAGIC:
+                        snap = room_server.snapshot()
                         info = _json.dumps({
                             "name": host_name,
-                            "room_code": room_code,
-                            "players": len(room_server.members),
+                            "room_code": snap.get("room_code", room_code),
+                            "players": len(snap.get("members", [])),
+                            "max_players": getattr(room_server, "max_players", 8),
                             "has_password": bool(room_server.password),
+                            "mods_hash": getattr(room_server, "mods_hash", ""),
+                            "state": snap.get("state", ROOM_WAITING),
+                            "room_port": getattr(room_server, "port", ROOM_PORT),
                         }, ensure_ascii=False)
                         sock.sendto(info.encode("utf-8"), addr)
                 except socket.timeout:

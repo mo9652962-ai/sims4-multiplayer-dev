@@ -175,7 +175,7 @@ while True:
     except Exception:
         break
 check('hello 入队', "hello" in _types, "types={}".format(_types))
-check('heartbeat 入队', "heartbeat" in _types)
+check('未认证 heartbeat 被丢弃', "heartbeat" not in _types)
 check('超大帧(>4KB)被丢弃', "chat" not in _types)
 check('丢弃有日志', any("pre-auth oversized frame dropped" in l for l in _LOGS))
 

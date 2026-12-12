@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Sims4Multiplayer 联机启动器 v6.1（游戏风格美化版）
+"""Sims4Multiplayer 联机启动器 (版本见 APP_VERSION)
 
 第二轮十轮研究升级（2026-08-04）:
 1. 侧边栏导航布局（游戏启动器主流设计，对齐 Steam/Epic 模式）
@@ -24,7 +24,7 @@ import time
 import customtkinter as ctk
 from PIL import Image, ImageTk
 
-APP_VERSION = "9.22.1"
+APP_VERSION = "9.80.0"
 APP_REPO = "mo9652962-ai/sims4-multiplayer-dev"  # v9.22 修复: 自动更新源指向本项目仓库
                                              # （原指向 second-brain，更新检查永远 404）
 UPDATE_URL = "https://api.github.com/repos/{}/releases/latest".format(APP_REPO)
@@ -35,9 +35,10 @@ MODS_DIR = os.path.join(DOCS_DIR, "Mods")
 CONFIG_PATH = os.path.join(MODS_DIR, "mp_launcher_config.json")
 LOG_PATH = os.path.join(MODS_DIR, "mp_debug.log")
 DEFAULT_PORT = 7655
+ROOM_PORT = 7660
 # v9.18: 启动器房间系统（百轮研究: S4MP 启动器建房流程 / EOS Lobby-Session 分离）
 try:
-    from room_protocol import RoomServer, RoomClient, ROOM_READY, ROOM_SYNCED, gen_room_code
+    from room_protocol import RoomServer, RoomClient, ROOM_READY, ROOM_SYNCED, gen_room_code, ROOM_PORT
     ROOM_PROTOCOL_OK = True
 except Exception:
     ROOM_PROTOCOL_OK = False
@@ -110,14 +111,31 @@ def get_local_ip():
 
 def check_port_open(host, port, timeout=0.5):
     start = time.time()
+    s = None
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         s.settimeout(timeout)
         s.connect((host, port))
-        s.close()
         return True, int((time.time() - start) * 1000)
     except Exception:
         return False, None
+    finally:
+        if s is not None:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+
+def validate_port(raw_val, default=DEFAULT_PORT):
+    """v9.30 A-30: 校验端口为 1-65535 合法整数，返回 (ok, port_int)。"""
+    try:
+        p = int(str(raw_val).strip())
+        if 1 <= p <= 65535:
+            return True, p
+    except Exception:
+        pass
+    return False, default
 
 
 def check_game_running():
@@ -175,6 +193,12 @@ class LauncherApp(ctk.CTk):
             bg_label.place(x=0, y=0, relwidth=1, relheight=1)
 
         self._monitor_running = False
+        self._room_poll_started = False
+        self._left_room = False
+        self._save_blocked = False
+        self._port_snapshot = DEFAULT_PORT
+        self._host_ip_snapshot = ""
+        self._mode_snapshot = "host"
         self._build_ui()
         self._load_settings()  # v8.1: 恢复上次设置（研究: settings persistence UX）
         self._check_update_async()  # v8.5: 自动更新检查（研究: GitHub Releases API）
@@ -359,6 +383,11 @@ class LauncherApp(ctk.CTk):
         self.join_pwd_entry = ctk.CTkEntry(grid, textvariable=self.join_pwd_var, width=120,
                                            placeholder_text="私密房间需填", show="*")
         self.join_pwd_entry.grid(row=4, column=1, sticky="w", padx=(10, 0), pady=4)
+        # v9.40: 观战模式加入开关
+        self.spectator_var = ctk.BooleanVar(value=False)
+        self.spectator_switch = ctk.CTkSwitch(grid, text="👁 观战模式", variable=self.spectator_var,
+                                              progress_color=C["blue"])
+        self.spectator_switch.grid(row=4, column=2, sticky="e", padx=(12, 0), pady=4)
 
         # 启动按钮
         btn_row = ctk.CTkFrame(pg, fg_color="transparent")
@@ -526,6 +555,10 @@ class LauncherApp(ctk.CTk):
                                              height=40, corner_radius=10, fg_color="#242424",
                                              hover_color="#2E2E2E", command=self._toggle_travel_auto)
         self.travel_auto_btn.grid(row=2, column=1, sticky="ew", padx=3, pady=2)
+        self.apply_mods_btn = ctk.CTkButton(btn_row, text="🧩 应用暂存 Mod", font=ctk.CTkFont(size=13),
+                                            height=36, corner_radius=10, fg_color="#242424",
+                                            hover_color="#2E2E2E", command=self._apply_staged_mods)
+        self.apply_mods_btn.grid(row=3, column=0, columnspan=2, sticky="ew", padx=3, pady=2)
 
         # 提示（全宽，row3）
         ctk.CTkLabel(pg, text="提示: 房主点「同步存档」需全员准备 → 同步完成 → 全员进图后房主可「开始游戏」。游戏内命令: mp_ready/mp_unready/mp_syncsave/mp_start/mp_leave/mp_kick",
@@ -587,24 +620,15 @@ class LauncherApp(ctk.CTk):
         try:
             is_room_protocol = bool(getattr(self, "room_server", None) or getattr(self, "room_client", None))
             if is_room_protocol:
-                # 启动器房间模式：按钮按协议状态控制
+                # 启动器房间模式：按钮按协议状态控制（v9.30 A-20: 状态机自治，不再外部覆写 server.state）
                 srv = getattr(self, "room_server", None)
                 cli = getattr(self, "room_client", None)
-                proto_state = (srv or cli).state
+                proto_state = srv.snapshot()["state"] if srv else cli.state
                 proto_host = bool(srv)
-                # v9.20.2: 游戏内 mp_syncsave 同步完成后, 把 room_server.state 流转到 synced
-                if proto_host and granted and proto_state in ("waiting", "ready", "syncing"):
-                    try:
-                        self.room_server.state = ROOM_SYNCED
-                        proto_state = ROOM_SYNCED
-                        self._log("同步完成: mp_lobby_state.start_granted=True → room_server.state=synced")
-                    except Exception as e:
-                        self._log("⚠ 状态流转失败: {}".format(e))
                 self.sync_btn.configure(
                     state="normal" if proto_host else "disabled",
                     text="📦 同步存档" if proto_host else "📦 同步存档(需房主)",
                     fg_color="#242424" if proto_host else "#1A1A1A")
-                # v9.20.2: start 启用 = 房主 且 (proto synced/launching 或 游戏 granted)
                 can_start = proto_host and (proto_state in ("synced", "launching") or granted)
                 self.start_btn.configure(
                     state="normal" if can_start else "disabled",
@@ -632,7 +656,10 @@ class LauncherApp(ctk.CTk):
         lines = ["{:<4} {:<16} {:<6} {:<6} {:<6} {:<6} {}".format("ID", "玩家", "准备", "进图", "在线", "状态", "身份"),
                  "-" * 58]
         for m in members:
-            tag = "🏠房主" if m.get("is_host") else "👤成员"
+            role_val = int(m.get("role", 0 if m.get("is_host") else 2))
+            tag = {0: "🏠房主", 1: "⭐副房主", 2: "👤成员", 3: "👁观战"}.get(role_val, "👤成员")
+            if m.get("is_host") and role_val == 2:
+                tag = "🏠房主"
             me = " ←我" if m.get("player_id") == my_pid else ""
             online = "🟢" if m.get("online", True) else "⚫"
             # 状态色（研究: Carbon status palette）
@@ -703,9 +730,10 @@ class LauncherApp(ctk.CTk):
             srv = getattr(self, "room_server", None)
             cli = getattr(self, "room_client", None)
             if srv:
-                members = list(srv.members.values())
-                room_code = srv.room_code
-                state = srv.state
+                snap = srv.snapshot()  # v9.30 A-19: 线程安全快照
+                members = snap["members"]
+                room_code = snap["room_code"]
+                state = snap["state"]
                 is_host = True
             elif cli:
                 members = cli.members
@@ -754,8 +782,11 @@ class LauncherApp(ctk.CTk):
             lines = ["{:<4} {:<14} {:<6} {}".format("ID", "玩家", "准备", "身份"),
                      "-" * 42]
             for m in members:
-                tag = "🏠房主" if m.get("is_host") else "👤成员"
-                ready = "✅" if m.get("ready") else "⬜"
+                role_val = int(m.get("role", 0 if m.get("is_host") else 2))
+                tag = {0: "🏠房主", 1: "⭐副房主", 2: "👤成员", 3: "👁观战"}.get(role_val, "👤成员")
+                if m.get("is_host") and role_val == 2:
+                    tag = "🏠房主"
+                ready = "✅" if m.get("ready") else ("👁" if role_val == 3 else "⬜")
                 me = " ←我" if (cli and m.get("player_id") == cli.player_id) else ""
                 lines.append("{:<4} {:<14} {:<6} {}".format(
                     m.get("player_id", "?"), m.get("name", "?")[:14], ready, tag + me))
@@ -773,7 +804,11 @@ class LauncherApp(ctk.CTk):
         self._bw_last = None
 
         def _loop():
-            import psutil
+            try:
+                import psutil
+            except ImportError:
+                self._bw_running = False
+                return
             while self._bw_running:
                 try:
                     io = psutil.net_io_counters()
@@ -789,7 +824,6 @@ class LauncherApp(ctk.CTk):
                 except Exception:
                     pass
                 time.sleep(2)
-        import threading
         threading.Thread(target=_loop, daemon=True).start()
 
     def _set_room_text(self, text):
@@ -810,16 +844,23 @@ class LauncherApp(ctk.CTk):
             self.pwd_entry.delete(0, "end")
 
     def _show_qr(self):
-        """生成房间邀请 QR 码（内容: 房主IP + 房间码 + 密码），弹窗显示"""
+        """生成房间邀请 QR 码（v9.30 A-17: 优先读 room_server 房间码与 ROOM_PORT）。"""
         try:
             import qrcode
-            from PIL import Image, ImageTk as _itk
+            from PIL import ImageTk as _itk
             state = self._read_lobby_state() or {}
-            room_code = state.get("room_code", "")
+            srv = getattr(self, "room_server", None)
+            if srv:
+                snap = srv.snapshot()
+                room_code = snap.get("room_code", "")
+                vis = "private" if srv.password else "public"
+                port_val = srv.port
+            else:
+                room_code = state.get("room_code", "")
+                vis = state.get("room_visibility", "public")
+                port_val = self.port_var.get() or DEFAULT_PORT
             my_ip = get_local_ip()
-            vis = state.get("room_visibility", "public")
-            # QR 内容: "IP:端口|房间码|密码(私密时)"
-            qr_text = "{}:{}|{}".format(my_ip, self.port_var.get(), room_code)
+            qr_text = "{}:{}|{}".format(my_ip, port_val, room_code)
             if vis == "private":
                 pwd = self.pwd_entry.get().strip()
                 if pwd:
@@ -828,62 +869,48 @@ class LauncherApp(ctk.CTk):
             qr.add_data(qr_text)
             qr.make(fit=True)
             img = qr.make_image(fill_color="#00FF85", back_color="#0D0D0D")
-            # 弹窗
             win = ctk.CTkToplevel(self)
             win.title("📱 扫码加入房间")
             win.geometry("300x400")
             win.configure(fg_color="#171717")
             photo = _itk.PhotoImage(img)
             lbl = ctk.CTkLabel(win, image=photo, text="")
-            lbl.image = photo  # 防 GC
+            lbl.image = photo
             lbl.pack(pady=(16, 4))
             ctk.CTkLabel(win, text="扫码加入房间", font=ctk.CTkFont(size=15, weight="bold"),
                          text_color=C["neon"]).pack()
-            ctk.CTkLabel(win, text="IP:{}:{} 码:{}".format(my_ip, self.port_var.get(), room_code),
+            ctk.CTkLabel(win, text="IP:{}:{} 码:{}".format(my_ip, port_val, room_code),
                          font=ctk.CTkFont(size=11), text_color=C["dim"]).pack(pady=(4, 16))
             self._log("QR 邀请已生成: {}".format(qr_text))
         except Exception as e:
             self._log("QR 生成失败: {}".format(e))
 
-    def _toggle_ready(self):
-        """我准备/取消（通过写命令文件让 mod 执行）"""
-        self._write_mp_cmd("mp_ready")
-        self._log("已发送准备指令 (游戏内 mp_ready)")
-
-    def _leave_room(self):
-        """离开房间（通过写命令文件让 mod 执行）"""
-        self._write_mp_cmd("mp_leave")
-        self._log("已发送离开房间指令")
-
-    def _sync_save(self):
-        """v9.20.1: 房主同步存档——发出指令 + 立即刷新显示进度"""
-        self._write_mp_cmd("mp_syncsave")
-        self._log("已发送同步存档指令 (房主 mp_syncsave)")
-        # 立即把按钮置为"同步中"并安排刷新（mod 侧 v9.20.1 会自动发最新存档）
+    def _apply_staged_mods(self):
+        """v9.50: 应用 Mods/SimSync_Stage 暂存区 Mod 到 Mods 目录（游戏未运行时）。"""
+        if check_game_running():
+            self._log("⚠ 请先退出《模拟人生 4》，再点击应用暂存 Mod")
+            return
         try:
-            self.sync_btn.configure(state="disabled", text="🔄 同步中...", fg_color="#1A1A1A")
-        except Exception:
-            pass
-        self.after(1500, self._refresh_room)
-
-    def _start_game(self):
-        """v9.20.1: 房主开始游戏——发出指令 + 立即刷新显示"""
-        self._write_mp_cmd("mp_start")
-        self._log("已发送开始游戏指令 (房主 mp_start)")
-        # 立即反馈 + 短延时刷新（mod 侧广播 start_game + clock 解除客机暂停）
-        try:
-            self.start_btn.configure(state="disabled", text="🚀 已发送开始...", fg_color="#1A1A1A")
-        except Exception:
-            pass
-        self.after(1500, self._refresh_room)
+            from src.multimod import mod_sync
+            n, errs = mod_sync.apply_staged_mods()
+            if errs:
+                self._log("⚠ Mod 应用部分失败: {}".format("; ".join(errs[:3])))
+            elif n > 0:
+                self._log("✅ 已应用 {} 个同步 Mod 到 Mods 目录".format(n))
+            else:
+                self._log("暂存区无可应用的 Mod")
+        except Exception as e:
+            self._log("❌ 应用 Mod 失败: {}".format(e))
 
     def _write_mp_cmd(self, cmd):
-        """写命令文件（mod 轮询读取执行——启动器到游戏内命令桥）"""
+        """写命令文件（v9.30 A-27: 临时文件 + os.replace 原子写入，防半截 JSON）"""
         try:
             os.makedirs(MODS_DIR, exist_ok=True)
             path = os.path.join(MODS_DIR, "mp_cmd.json")
-            with open(path, "w", encoding="utf-8") as f:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
                 json.dump({"cmd": cmd, "ts": time.time()}, f)
+            os.replace(tmp, path)
         except Exception as e:
             self._log("写命令失败: {}".format(e))
 
@@ -969,33 +996,20 @@ class LauncherApp(ctk.CTk):
         self.chat_text.configure(state="disabled")
 
     def _send_chat(self):
-        """发送聊天：写入游戏指令文件（游戏内 mp_poll 执行）+ 本机显示"""
+        """发送聊天（v9.30 A-5/A-28: 合并唯一实现，只写单向 chat_cmd.txt 由 mod 处理，不再改写 mp_lobby_state.json）"""
         text = self.chat_input.get().strip()
         if not text:
             return
         self.chat_input.delete(0, "end")
         try:
-            # 写入指令文件（mod 的游戏内轮询会读取执行）
-            cmd_dir = os.path.join(os.path.expanduser("~"), "Documents", "Electronic Arts",
-                                   "The Sims 4", "Mods", "Sims4Multiplayer")
+            cmd_dir = os.path.join(MODS_DIR, "Sims4Multiplayer")
             os.makedirs(cmd_dir, exist_ok=True)
             with open(os.path.join(cmd_dir, "chat_cmd.txt"), "a", encoding="utf-8") as f:
                 f.write(text + "\n")
-            # v9.1: 修复本机不显示的 bug——直接写 lobby state 的 chat 字段
-            # （启动器环境没有 multimod 包，不能 import lobby；改为直接读改写 json）
-            try:
-                state = self._read_lobby_state() or {}
-                chat = list(state.get("chat", []))
-                chat.append({"from": "我", "text": str(text)[:200],
-                             "ts": __import__("time").strftime("%H:%M:%S")})
-                state["chat"] = chat[-20:]
-                st_path = os.path.join(MODS_DIR, "mp_lobby_state.json")
-                with open(st_path, "w", encoding="utf-8") as f:
-                    json.dump(state, f, ensure_ascii=False, indent=2)
-            except Exception:
-                pass
-            # 立即刷新聊天框
-            self._refresh_chat()
+            self.chat_text.configure(state="normal")
+            self.chat_text.insert("end", "\n{} [我] {}".format(time.strftime("%H:%M:%S"), text))
+            self.chat_text.configure(state="disabled")
+            self.chat_text.see("end")
             self._log("已发送: {}".format(text))
         except Exception as e:
             self._log("发送失败: {}".format(e))
@@ -1165,7 +1179,18 @@ class LauncherApp(ctk.CTk):
         return os.path.join(os.path.expanduser("~"), "AppData", "Local", "Sims4Multiplayer", "settings.json")
 
     def _on_close(self):
-        """v9.22.1: 关闭前记忆窗口几何（下次启动恢复位置和大小）"""
+        """v9.22.1 + v9.30 A-34: 关窗时停止后台监控、断开发起房间并保存窗口几何。"""
+        self._monitor_running = False
+        self._bw_running = False
+        try:
+            if getattr(self, "room_server", None):
+                self.room_server.stop()
+                self.room_server = None
+            if getattr(self, "room_client", None):
+                self.room_client.disconnect()
+                self.room_client = None
+        except Exception:
+            pass
         try:
             self._save_settings()
         except Exception:
@@ -1190,18 +1215,12 @@ class LauncherApp(ctk.CTk):
                         var.set(s[key])
                     except Exception:
                         pass
-            # 可见性/密码（房间页）
-            for name, key in [("vis_var", "visibility"), ("pwd_entry", "password")]:
-                obj = getattr(self, name, None)
-                if obj is not None and key in s:
-                    try:
-                        if name == "vis_var":
-                            obj.set(s[key])
-                        else:
-                            obj.delete(0, "end")
-                            obj.insert(0, s[key])
-                    except Exception:
-                        pass
+            # 可见性（v9.30 A-29: 密码不再落盘 settings.json，只内存会话使用）
+            if hasattr(self, "vis_var") and "visibility" in s:
+                try:
+                    self.vis_var.set(s["visibility"])
+                except Exception:
+                    pass
             # v8.8: 主题恢复（先应用再设置下拉框）
             if "theme" in s and hasattr(self, "theme_var"):
                 try:
@@ -1237,8 +1256,6 @@ class LauncherApp(ctk.CTk):
                 s["auto_sync"] = self.auto_sync_var.get()
             if hasattr(self, "vis_var"):
                 s["visibility"] = self.vis_var.get()
-            if hasattr(self, "pwd_entry"):
-                s["password"] = self.pwd_entry.get()
             if hasattr(self, "theme_var"):
                 s["theme"] = self.theme_var.get()
             d = os.path.dirname(self._settings_path())
@@ -1270,28 +1287,28 @@ class LauncherApp(ctk.CTk):
             self.my_ip_label.configure(text="")
             self.launch_btn.configure(text="🚀 加入房间")
 
-    def _send_chat(self):
-        msg = self.chat_input.get().strip()
-        if not msg:
-            return
-        self.chat_input.delete(0, "end")
-        self.chat_text.configure(state="normal")
-        self.chat_text.insert("end", "我: {}\n".format(msg))
-        self.chat_text.configure(state="disabled")
-        self.chat_text.see("end")
-
     def _build_config(self):
         mode = self.mode_var.get()
-        port = int(self.port_var.get() or DEFAULT_PORT)
+        ok_port, port = validate_port(self.port_var.get() or DEFAULT_PORT, DEFAULT_PORT)
+        if not ok_port:
+            self._log("⚠ 端口无效，使用默认 {}".format(DEFAULT_PORT))
         cfg = {"mode": mode, "port": port, "auto_sync": self.auto_sync_var.get(),
                "game_dir": self.game_dir_var.get(), "ts": time.time(),
                "visibility": "public", "password": "",
+               "spectator": bool(self.spectator_var.get()) if hasattr(self, "spectator_var") else False,
                "name": getattr(self, "name_var", None).get().strip()[:16] if hasattr(self, "name_var") else ""}
         if hasattr(self, "vis_var"):
             cfg["visibility"] = self.vis_var.get()
-            cfg["password"] = self.pwd_entry.get().strip()
+            if cfg["mode"] == "host":
+                cfg["password"] = self.pwd_entry.get().strip()
         if mode == "join":
             cfg["host"] = self.host_ip_var.get().strip()
+            if hasattr(self, "join_pwd_var") and self.join_pwd_var.get().strip():
+                cfg["password"] = self.join_pwd_var.get().strip()
+            if hasattr(self, "room_code_var") and self.room_code_var.get().strip():
+                cfg["room_code"] = self.room_code_var.get().strip().upper()
+        elif getattr(self, "room_server", None):
+            cfg["room_code"] = self.room_server.room_code
         return cfg
 
     def _write_config(self):
@@ -1324,7 +1341,7 @@ class LauncherApp(ctk.CTk):
         self._start_game_after_room()
 
     def _create_room(self):
-        """房主创建房间（启动器开 TCP 房间服务，不启动游戏）"""
+        """房主创建房间（v9.30 A-11/A-15: 密码校验 + 启动成功再赋值 self.room_server）"""
         if not ROOM_PROTOCOL_OK:
             self._log("❌ 房间模块加载失败（room_protocol.py 缺失）")
             return
@@ -1332,140 +1349,224 @@ class LauncherApp(ctk.CTk):
             name = getattr(self, "name_var", None).get().strip()[:16] if hasattr(self, "name_var") else "房主"
             if not name:
                 name = "房主"
-            # v9.18: 私密房间密码
             pwd = ""
             if hasattr(self, "vis_var") and self.vis_var.get() == "private":
                 pwd = getattr(self, "pwd_entry", None).get().strip() if hasattr(self, "pwd_entry") else ""
-            self.room_server = RoomServer(host_name=name, port=7660, password=pwd)
-            if not self.room_server.start():
-                self._log("❌ 房间服务启动失败（端口被占用？）")
+                if len(pwd) < 4:
+                    self._log("❌ 私密房间需设置至少 4 位密码")
+                    if hasattr(self, "pwd_entry"):
+                        self.pwd_entry.focus_set()
+                    return
+            mods_hash = ""
+            try:
+                from src.multimod import mod_sync
+                mods_hash = mod_sync.get_host_manifest_hash()
+            except Exception:
+                pass
+            srv = RoomServer(host_name=name, port=ROOM_PORT, password=pwd, mods_hash=mods_hash)
+            try:
+                srv.start()
+            except Exception as e:
+                self._log("❌ 房间服务启动失败: {}".format(e))
+                try:
+                    srv.stop()
+                except Exception:
+                    pass
                 return
-            # 房间页显示房间码
-            self.room_code_label.configure(text=self.room_server.room_code)
+            self._left_room = False
+            self._save_blocked = False
+            self.room_server = srv
+            self.room_code_label.configure(text=srv.room_code)
             self.room_status.configure(text="🏠 房间已创建 | 等待成员加入...", text_color=C["neon"])
-            self._log("🏠 房间已创建！房间码: {}（告诉朋友加入）".format(self.room_server.room_code))
+            self._log("🏠 房间已创建！房间码: {}（告诉朋友加入）".format(srv.room_code))
             self._log("💡 成员加入后，双方点「我准备」→ 同步存档 → 开始游戏")
             self._room_poll()
             self.pages[1].tkraise()
             self._switch_tab(1)
-            # 房主自动准备
-            self.room_server.host_set_ready(True)
+            srv.host_set_ready(True)
         except Exception as e:
             self._log("❌ 创建房间失败: {}".format(e))
 
     def _join_room(self):
-        """加入者通过房间码/IP 加入房主的房间（不启动游戏）"""
+        """加入者通过房间码/IP 加入房主房间（v9.30 A-6/A-10/A-11/A-13/A-18/A-22）"""
         if not ROOM_PROTOCOL_OK:
             self._log("❌ 房间模块加载失败（room_protocol.py 缺失）")
             return
-        try:
-            host = self.host_ip_var.get().strip()
-            if not host:
-                self._log("❌ 请输入房主 IP")
-                return
-            name = getattr(self, "name_var", None).get().strip()[:16] if hasattr(self, "name_var") else "玩家"
-            if not name:
-                name = "玩家"
-            room_code = ""
-            if hasattr(self, "room_code_entry"):
-                room_code = self.room_code_entry.get().strip()
-            pwd = ""
-            if hasattr(self, "join_pwd_entry"):
-                pwd = self.join_pwd_var.get().strip()
-            self.room_client = RoomClient(host, port=7660, name=name, room_code=room_code, password=pwd)
-            self.room_client.on("rejected", lambda d: self._log("❌ {}".format(d.get("reason", "被拒绝"))))
-            # v9.20.4: 成员监听房主「开始游戏」广播 → 自动写 join 配置 + 启动游戏
-            # (之前只显示 launching 状态却不启动游戏, 导致成员只能手动开且无法同步)
-            def _on_game_start(msg):
-                try:
-                    self._log("🚀 房主已开始游戏，正在自动启动...")
-                    if msg.get("save_name"):
-                        self._log("📦 同步存档: {}".format(msg["save_name"]))
-                    self.after(500, self._start_game_after_room)
-                except Exception as e:
-                    self._log("❌ 自动启动失败: {}".format(e))
-            self.room_client.on("game_start", _on_game_start)
-            # v9.20.4: 成员收到存档 → 立即写入 Saves 目录 (否则游戏内无档可同步)
-            def _on_save_received(msg):
-                try:
-                    saves_dir = os.path.join(DOCS_DIR, "Saves")
-                    ok, path = self.room_client.save_to(saves_dir)
-                    if ok:
-                        self._log("✅ 存档已写入: {}".format(os.path.basename(path)))
-                    else:
-                        self._log("❌ 存档写入失败: {}".format(path))
-                except Exception as e:
-                    self._log("❌ 存档写入异常: {}".format(e))
-            self.room_client.on("save_received", _on_save_received)
-            ok, err = self.room_client.connect()
-            if not ok:
-                self._log("❌ {}".format(err))
-                return
-            self._log("✅ 已连接房间（等待房主开始）")
+        host = self.host_ip_var.get().strip()
+        if not host:
+            self._log("❌ 请输入房主 IP")
+            return
+        room_code = self.room_code_entry.get().strip().upper() if hasattr(self, "room_code_entry") else ""
+        if not room_code:
+            self._log("❌ 请输入 6 位房间码")
+            return
+        name = getattr(self, "name_var", None).get().strip()[:16] if hasattr(self, "name_var") else "玩家"
+        if not name:
+            name = "玩家"
+        pwd = self.join_pwd_var.get().strip() if hasattr(self, "join_pwd_var") else ""
+        spectator = bool(self.spectator_var.get()) if hasattr(self, "spectator_var") else False
+
+        cli = RoomClient(host, port=ROOM_PORT, name=name, room_code=room_code,
+                         password=pwd, spectator=spectator)
+
+        def _on_joined(_msg):
+            self._left_room = False
+            self._save_blocked = False
+            self.room_client = cli
+            self._log("✅ 已加入房间（等待房主开始）")
             self._room_poll()
             self.pages[1].tkraise()
             self._switch_tab(1)
-        except Exception as e:
-            self._log("❌ 加入房间失败: {}".format(e))
+
+        def _on_rejected(d):
+            self._log("❌ {}".format(d.get("reason", "被拒绝")))
+            try:
+                cli.disconnect()
+            except Exception:
+                pass
+            if getattr(self, "room_client", None) is cli:
+                self.room_client = None
+
+        def _on_disconnected(_d=None):
+            if getattr(self, "room_client", None) is cli:
+                self.room_client = None
+                self.room_status.configure(text="⚠ 房主已离开或断开连接", text_color=C["danger"])
+                self._log("⚠ 与房主房间连接已断开")
+
+        def _on_save_received(_msg):
+            if check_game_running():
+                self._log("⚠ 游戏正在运行，请先退出游戏后再同步存档")
+                self._save_blocked = True
+                return
+            saves_dir = os.path.join(DOCS_DIR, "Saves")
+            ok, path = cli.save_to(saves_dir)
+            if ok:
+                self._log("✅ 存档已写入: {}".format(os.path.basename(path)))
+            else:
+                self._save_blocked = True
+                self._log("❌ 存档写入失败: {}".format(path))
+
+        def _on_save_error(d):
+            self._save_blocked = True
+            self._log("❌ 存档校验失败，已阻断启动: {}".format((d or {}).get("reason", "")))
+
+        def _on_game_start(msg):
+            if self._save_blocked:
+                self._log("❌ 存档未通过校验，拒绝自动启动游戏")
+                return
+            self._log("🚀 房主已开始游戏，正在自动启动...")
+            if msg and msg.get("save_name"):
+                self._log("📦 同步存档: {}".format(msg["save_name"]))
+            self.after(500, self._start_game_after_room)
+
+        cli.on("joined", lambda d: self.after(0, lambda m=d: _on_joined(m)))
+        cli.on("rejected", lambda d: self.after(0, lambda m=d: _on_rejected(m)))
+        cli.on("disconnected", lambda d=None: self.after(0, _on_disconnected))
+        cli.on("save_received", lambda d: self.after(0, lambda m=d: _on_save_received(m)))
+        cli.on("save_error", lambda d: self.after(0, lambda m=d: _on_save_error(m)))
+        cli.on("game_start", lambda d: self.after(0, lambda m=d: _on_game_start(m)))
+
+        self._log("🔌 正在加入 {}:{} (码 {})...".format(host, ROOM_PORT, room_code))
+
+        def _connect_worker():
+            ok, err = cli.connect()
+            if not ok:
+                self.after(0, lambda e=err: self._log("❌ {}".format(e)))
+
+        threading.Thread(target=_connect_worker, daemon=True).start()
 
     def _scan_rooms(self):
-        """v9.18: 扫描局域网房间（UDP 广播）"""
-        try:
-            from room_protocol import discover_rooms
-            self._log("🔍 正在扫描局域网房间...")
-            rooms = discover_rooms(timeout=2.0)
-            if not rooms:
-                self._log("未发现房间。确保房主在同一局域网且已创建房间。")
+        """v9.18 + v9.30 A-10/A-39 + v9.40: 异步扫描局域网房间列表（含人数/密码/Mod指纹）。"""
+        self._log("🔍 正在扫描局域网房间...")
+
+        def _scan_worker():
+            try:
+                from room_protocol import discover_rooms
+                rooms = discover_rooms(timeout=2.0)
+            except Exception as e:
+                self.after(0, lambda err=e: self._log("扫描失败: {}".format(err)))
                 return
-            self._log("发现 {} 个房间:".format(len(rooms)))
-            for r in rooms:
-                has_pwd = "🔒" if r.get("has_password") else "🔓"
-                self._log("  {} {} | {} | {}人 | 码:{}".format(
-                    has_pwd, r.get("ip", "?"), r.get("name", "?"),
-                    r.get("players", 0), r.get("room_code", "")))
-                # 自动填入第一个发现的房间
-                if r == rooms[0]:
-                    self.host_ip_var.set(r.get("ip", ""))
-                    if hasattr(self, "room_code_entry"):
-                        self.room_code_var.set(r.get("room_code", ""))
-                    if r.get("has_password"):
-                        self._log("⚠ 此房间需要密码，请在「房间密码」框输入")
-                    self._log("已填入: IP={} 房间码={}".format(
-                        r.get("ip"), r.get("room_code")))
-        except Exception as e:
-            self._log("扫描失败: {}".format(e))
+
+            def _apply():
+                if not rooms:
+                    self._log("未发现房间。确保房主在同一局域网且已创建房间。")
+                    return
+                self._log("发现 {} 个房间:".format(len(rooms)))
+                for i, r in enumerate(rooms):
+                    has_pwd = "🔒" if r.get("has_password") else "🔓"
+                    max_p = r.get("max_players", 8)
+                    mh = r.get("mods_hash", "")
+                    mtag = " | Mod:{}".format(mh) if mh else ""
+                    self._log("  {} {} | {} | {}/{}人 | 码:{}{}".format(
+                        has_pwd, r.get("ip", "?"), r.get("name", "?"),
+                        r.get("players", 0), max_p, r.get("room_code", ""), mtag))
+                    if i == 0:
+                        self.host_ip_var.set(r.get("ip", ""))
+                        if hasattr(self, "room_code_entry"):
+                            self.room_code_var.set(r.get("room_code", ""))
+                        if r.get("has_password"):
+                            self._log("⚠ 此房间需要密码，请在「房间密码」框输入")
+                        self._log("已填入: IP={} 房间码={}".format(r.get("ip"), r.get("room_code")))
+
+            self.after(0, _apply)
+
+        threading.Thread(target=_scan_worker, daemon=True).start()
 
     def _room_poll(self):
-            """轮询房间状态刷新 UI（连接页按钮解锁房间页）"""
+        """轮询房间状态刷新 UI（v9.30 A-16: 单例轮询链，防叠加）"""
+        if self._room_poll_started:
+            return
+        self._room_poll_started = True
+
+        def _tick():
             try:
                 if getattr(self, "room_server", None) or getattr(self, "room_client", None):
                     self._refresh_room()
-                self.after(500, self._room_poll)
             except Exception as e:
                 self._log("⚠ 轮询异常: {}".format(e))
+            finally:
+                self.after(500, _tick)
+
+        self.after(500, _tick)
 
     def _toggle_ready(self):
-        """我准备/取消准备（启动器房间模式）"""
+        """我准备/取消准备（v9.30 A-2: 协议模式 + mod 命令桥统一合并）"""
         try:
             if getattr(self, "room_server", None):
-                ready = not self.room_server.members.get(0, {}).get("ready", False)
-                self.room_server.host_set_ready(ready)
-                self._log("✅ 我准备" if ready else "取消准备")
+                snap = self.room_server.snapshot()
+                cur = next((m.get("ready", False) for m in snap["members"] if m.get("player_id") == 0), False)
+                self.room_server.host_set_ready(not cur)
+                self._log("✅ 我准备" if not cur else "取消准备")
+                self._refresh_room()
             elif getattr(self, "room_client", None):
-                cur = any(m.get("player_id") == self.room_client.player_id and m.get("ready") for m in self.room_client.members)
+                cur = any(m.get("player_id") == self.room_client.player_id and m.get("ready")
+                          for m in self.room_client.members)
                 self.room_client.set_ready(not cur)
                 self._log("✅ 我准备" if not cur else "取消准备")
-            self._refresh_room()
+                self._refresh_room()
+            else:
+                self._write_mp_cmd("mp_ready")
+                self._log("已发送准备指令 (游戏内 mp_ready)")
         except Exception as e:
             self._log("准备失败: {}".format(e))
 
     def _sync_save(self):
-        """同步存档（房主：选存档文件 → 分块发给成员）"""
+        """同步存档（v9.30 A-4/A-9: 统一协议/mod 模式 + 后台线程发送不卡界面）"""
         try:
-            if not getattr(self, "room_server", None):
-                self._log("只有房主可同步存档（启动器房间模式）")
+            srv = getattr(self, "room_server", None)
+            if getattr(self, "room_client", None):
+                self._log("只有房主可同步存档")
                 return
-            if self.room_server.state != ROOM_READY:
+            if not srv:
+                self._write_mp_cmd("mp_syncsave")
+                self._log("已发送同步存档指令 (房主 mp_syncsave)")
+                try:
+                    self.sync_btn.configure(state="disabled", text="🔄 同步中...", fg_color="#1A1A1A")
+                except Exception:
+                    pass
+                self.after(1500, self._refresh_room)
+                return
+            if srv.snapshot()["state"] != ROOM_READY:
                 self._log("⏳ 需全员准备后才可同步存档")
                 return
             import tkinter.filedialog as fd
@@ -1475,36 +1576,63 @@ class LauncherApp(ctk.CTk):
             if not path:
                 return
             filename = os.path.basename(path)
-            ok, msg = self.room_server.host_start_save_sync(path, filename)
-            self._log("📦 {}".format(msg))
-            self._refresh_room()
+            self.sync_btn.configure(state="disabled", text="🔄 同步中...", fg_color="#1A1A1A")
+
+            def _prog(cur_i, total_n):
+                frac = float(cur_i) / max(1, total_n)
+                self.after(0, lambda f=frac: self.progress.set(f))
+
+            def _worker():
+                ok, msg = srv.host_start_save_sync(path, filename, progress_cb=_prog)
+                self.after(0, lambda: (
+                    self._log("📦 {}".format(msg)),
+                    self.sync_btn.configure(state="normal", text="📦 同步存档(房主)", fg_color="#242424"),
+                    self._refresh_room(),
+                ))
+
+            threading.Thread(target=_worker, daemon=True).start()
         except Exception as e:
             self._log("同步存档失败: {}".format(e))
 
     def _start_game(self):
-        """开始游戏：广播 start_game → 写 mod 配置 → 双方启动游戏"""
+        """开始游戏（v9.30 A-1/A-12: 统一协议/mod 桥，mod 模式下游戏已运行只发命令不双开）"""
         try:
             if getattr(self, "room_server", None):
-                self.room_server.host_start_game(game_port=DEFAULT_PORT)
+                _, game_port = validate_port(self.port_var.get() or DEFAULT_PORT, DEFAULT_PORT)
+                self.room_server.host_start_game(game_port=game_port)
                 self._log("🚀 开始游戏广播已发送，正在启动...")
-            self._start_game_after_room()
+                self._start_game_after_room()
+                return
+            if getattr(self, "room_client", None):
+                self._log("等待房主点「开始游戏」")
+                return
+            self._write_mp_cmd("mp_start")
+            self._log("已发送开始游戏指令 (房主 mp_start)")
+            if not check_game_running():
+                self._start_game_after_room()
         except Exception as e:
             self._log("❌ 开始游戏失败: {}".format(e))
 
     def _start_game_after_room(self):
-        """写 mod 配置 + 启动游戏（v9.18: 从房间阶段进入游戏阶段）"""
+        """写 mod 配置 + 启动游戏（v9.30 A-12/A-21/A-22: 退房拦截/校验阻断/防双开）"""
+        if getattr(self, "_left_room", False):
+            return
+        if getattr(self, "_save_blocked", False):
+            self._log("❌ 存档校验未通过，取消启动游戏")
+            return
         try:
             if getattr(self, "room_server", None):
-                # 房主：写 host 配置
                 self.mode_var.set("host")
                 self._write_config()
             elif getattr(self, "room_client", None):
-                # 加入者：写 join 配置（连接房主机器的 IP）
                 self.host_ip_var.set(self.room_client.host_ip)
                 self.mode_var.set("join")
                 self._write_config()
             else:
                 self._write_config()
+            if check_game_running():
+                self._log("游戏已在运行，配置已更新（游戏内可执行 mp_apply）")
+                return
             exe = os.path.join(self.game_dir_var.get(), GAME_EXE)
             if not os.path.exists(exe):
                 self._log("❌ 找不到游戏: {}".format(exe))
@@ -1514,21 +1642,26 @@ class LauncherApp(ctk.CTk):
                              creationflags=subprocess.CREATE_NO_WINDOW)
             self.status_badge.configure(text="● 等待游戏", text_color=C["warn"])
             self.progress.start()
-            self.after(3000, self._auto_minimize)
+            self.after(3000, lambda: self._auto_minimize(0))
         except Exception as e:
             self._log("❌ 启动失败: {}".format(e))
 
     def _leave_room(self):
-        """离开房间"""
+        """离开房间（v9.30 A-3/A-21/A-31: 统一协议/mod 模式 + 停带宽监控）"""
+        self._left_room = True
+        self._bw_running = False
         try:
             if getattr(self, "room_server", None):
                 self.room_server.stop()
                 self.room_server = None
                 self._log("🚪 已离开房间（房间已关闭）")
-            if getattr(self, "room_client", None):
+            elif getattr(self, "room_client", None):
                 self.room_client.disconnect()
                 self.room_client = None
                 self._log("🚪 已离开房间")
+            else:
+                self._write_mp_cmd("mp_leave")
+                self._log("已发送离开房间指令 (mp_leave)")
             self.room_code_label.configure(text="----")
             self._set_room_text("（暂无房间状态）\n\n创建或加入房间后，这里会显示成员列表。")
             self.room_status.configure(text="未连接房间", text_color=C["dim"])
@@ -1537,15 +1670,16 @@ class LauncherApp(ctk.CTk):
         except Exception as e:
             self._log("离开失败: {}".format(e))
 
-    def _auto_minimize(self):
-        """游戏启动后自动最小化（托盘式，保留监控线程）"""
+    def _auto_minimize(self, tries=0):
+        """游戏启动后自动最小化（v9.30 A-32: 最多重试 12 次≈1 分钟）"""
         try:
             if check_game_running():
                 self.iconify()
                 self._log("游戏已启动，启动器最小化到任务栏")
+            elif tries < 12:
+                self.after(5000, lambda t=tries + 1: self._auto_minimize(t))
             else:
-                # 游戏还没起来，稍后再试
-                self.after(5000, self._auto_minimize)
+                self._log("⚠ 1 分钟内未检测到游戏进程，已停止等待")
         except Exception:
             pass
 
@@ -1562,12 +1696,20 @@ class LauncherApp(ctk.CTk):
             cmds = [
                 ['netsh', 'advfirewall', 'firewall', 'delete', 'rule', 'name=Sims4-Multiplayer-IN'],
                 ['netsh', 'advfirewall', 'firewall', 'delete', 'rule', 'name=Sims4-Multiplayer-OUT'],
+                ['netsh', 'advfirewall', 'firewall', 'delete', 'rule', 'name=Sims4-Multiplayer-Room'],
+                ['netsh', 'advfirewall', 'firewall', 'delete', 'rule', 'name=Sims4-Multiplayer-UDP'],
                 ['netsh', 'advfirewall', 'firewall', 'add', 'rule', 'name=Sims4-Multiplayer-IN',
                  'dir=in', 'action=allow', 'protocol=TCP', 'localport={}'.format(DEFAULT_PORT),
                  'profile=any', 'program={}'.format(exe)],
                 ['netsh', 'advfirewall', 'firewall', 'add', 'rule', 'name=Sims4-Multiplayer-OUT',
                  'dir=out', 'action=allow', 'protocol=TCP', 'localport={}'.format(DEFAULT_PORT),
                  'profile=any', 'program={}'.format(exe)],
+                ['netsh', 'advfirewall', 'firewall', 'add', 'rule', 'name=Sims4-Multiplayer-Room',
+                 'dir=in', 'action=allow', 'protocol=TCP', 'localport={}'.format(ROOM_PORT),
+                 'profile=any'],
+                ['netsh', 'advfirewall', 'firewall', 'add', 'rule', 'name=Sims4-Multiplayer-UDP',
+                 'dir=in', 'action=allow', 'protocol=UDP', 'localport=7656,7661',
+                 'profile=any'],
             ]
             for c in cmds:
                 subprocess.run(c, capture_output=True, text=True, encoding="gbk", errors="ignore",
@@ -1628,36 +1770,48 @@ class LauncherApp(ctk.CTk):
         self._save_settings()
 
     def _upnp_toggle(self):
-        """UPnP 开关：开启时映射端口，关闭时删除映射"""
+        """UPnP 开关：后台线程执行端口映射，不阻塞 GUI"""
         if not getattr(self, "_upnp_on", False):
-            # 先配防火墙（UPnP 需要配合）
-            self._setup_firewall()
-            ok = self._upnp_open()
-            self._upnp_on = ok
-            if ok:
-                self.upnp_status.configure(text="✅ 已开启", text_color=C["neon"])
-                pub = self._stun_public_ip()
-                self._log("公网地址（供异地朋友）: {}:{}".format(pub, self.port_var.get() or DEFAULT_PORT))
-            else:
-                self.upnp_status.configure(text="❌ 失败", text_color=C["warn"])
+            def _worker():
+                self._setup_firewall()
+                ok = self._upnp_open()
+                def _done():
+                    self._upnp_on = ok
+                    if ok:
+                        self.upnp_status.configure(text="✅ 已开启", text_color=C["neon"])
+                        pub = self._stun_public_ip()
+                        self._log("本机联机参考地址（同网络或已完成端口映射时可用）: {}:{}".format(
+                            pub, self._port_snapshot))
+                    else:
+                        self.upnp_status.configure(text="❌ 失败", text_color=C["warn"])
+                self.after(0, _done)
+            threading.Thread(target=_worker, daemon=True).start()
         else:
-            self._upnp_close()
-            self._upnp_on = False
-            self.upnp_status.configure(text="未开启", text_color=C["dim"])
+            def _close_worker():
+                self._upnp_close()
+                self.after(0, lambda: (
+                    setattr(self, "_upnp_on", False),
+                    self.upnp_status.configure(text="未开启", text_color=C["dim"]),
+                ))
+            threading.Thread(target=_close_worker, daemon=True).start()
 
     def _stun_public_ip(self):
-        """v8.2: STUN 检测公网 IP（研究: STUN protocol）——异地联机地址"""
+        """获取出网网卡 IP（仅同网络或配合端口映射可用；真实 STUN 留待 v9.90）"""
+        s = None
         try:
             import socket as _s
             s = _s.socket(_s.AF_INET, _s.SOCK_DGRAM)
             s.settimeout(3)
-            # 连接 STUN 服务器获取映射后的公网地址（不发送数据，仅 connect 触发 NAT 映射）
             s.connect(("8.8.8.8", 80))
-            local = s.getsockname()[0]
-            s.close()
-            return local
+            return s.getsockname()[0]
         except Exception:
             return get_local_ip()
+        finally:
+            if s is not None:
+                try:
+                    s.close()
+                except Exception:
+                    pass
 
     def _open_mods(self):
         try:
@@ -1731,6 +1885,13 @@ class LauncherApp(ctk.CTk):
 
     def _auto_refresh_room(self):
         try:
+            # v9.30 A-7: 主线程把 StringVar 拍快照，供监控线程安全读取
+            if hasattr(self, "port_var"):
+                _, self._port_snapshot = validate_port(self.port_var.get() or DEFAULT_PORT, DEFAULT_PORT)
+            if hasattr(self, "host_ip_var"):
+                self._host_ip_snapshot = self.host_ip_var.get().strip()
+            if hasattr(self, "mode_var"):
+                self._mode_snapshot = self.mode_var.get()
             self._refresh_room()
         except Exception:
             pass
@@ -1747,8 +1908,8 @@ class LauncherApp(ctk.CTk):
                     last_game = game
                     self.after(0, lambda g=game: self._update_game(g))
 
-                port = int(self.port_var.get() or DEFAULT_PORT)
-                if self.mode_var.get() == "host":
+                port = self._port_snapshot
+                if self._mode_snapshot == "host":
                     ok, lat = check_port_open("127.0.0.1", port)
                     if ok != last_conn:
                         last_conn = ok
@@ -1756,7 +1917,7 @@ class LauncherApp(ctk.CTk):
                     elif ok:
                         self.after(0, lambda l=lat: self.info_latency.configure(text="延迟: {}ms".format(l)))
                 else:
-                    host = self.host_ip_var.get().strip()
+                    host = self._host_ip_snapshot
                     if host:
                         ok, lat = check_port_open(host, port)
                         if ok != last_conn:
@@ -1818,14 +1979,13 @@ _MUTEX_HANDLE = None
 
 
 def acquire_single_instance():
-    """创建命名 Mutex，防止启动器多开（第二次启动直接退出）"""
+    """创建命名 Mutex，防止启动器多开（v9.30 A-35: use_last_error=True 确保 GetLastError 可靠）"""
     global _MUTEX_HANDLE
     try:
-        kernel32 = ctypes.windll.kernel32
-        # Global\ 前缀跨会话生效；ERROR_ALREADY_EXISTS=183 表示已有实例
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         _MUTEX_HANDLE = kernel32.CreateMutexW(None, False,
                                               "Global\\Sims4MultiplayerLauncher_7E1C9A2F")
-        err = kernel32.GetLastError()
+        err = ctypes.get_last_error()
         if err == 183:  # ERROR_ALREADY_EXISTS
             return False
         return True

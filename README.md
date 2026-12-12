@@ -1,12 +1,10 @@
-> ⚠️ **已搁置**：本项目自 2026 年 11 月起停止维护，仅作存档参考，不再接受问题反馈。
-
 # Sims4Multiplayer — 自制模拟人生联机 mod（SimSync）
 
 > **SimSync 是自研的《模拟人生 4》联机 mod：Python 3.7 游戏内脚本 + 自研 TCP 协议 + Windows 启动器，支持房间大厅、存档同步与 9 类游戏状态同步——从零反编译游戏 API 完成接口设计，无第三方运行时依赖。**
 > 项目启动：2026-08-03 · 开发者：sora + k (Hermes) · 协议版本 v2（HMAC 验签）
 
 <p>
-  <img src="https://img.shields.io/badge/version-v9.28-7C3AED?style=flat-square" alt="v9.28">
+  <img src="https://img.shields.io/badge/version-v9.80-7C3AED?style=flat-square" alt="v9.80">
   <img src="https://img.shields.io/badge/python-3.7-3776AB?style=flat-square" alt="Python 3.7">
   <img src="https://img.shields.io/badge/protocol-TCP--JSON--HMAC-16A34A?style=flat-square" alt="TCP/JSON/HMAC">
   <img src="https://img.shields.io/badge/license-GPL--3.0-EA580C?style=flat-square" alt="GPL-3.0">
@@ -18,15 +16,16 @@
 
 | 模块 | 状态 | 说明 |
 |------|:---:|------|
-| 状态同步层 | ✅ | 聊天 / 位置 / 时钟 / 金钱 / 物品 / 心情 / 关系 / 属性 / 购买，9 类同步 |
-| 房间大厅系统 | ✅ | 建房 / 密码房 / 准备-就绪 / 踢人 / 晋升主机 / 存档同步 / 一键开局 |
+| 状态同步层 | ✅ | 聊天 / 位置 / 时钟 / 金钱 / 物品 / 心情 / 关系 / 属性 / 购买，9 类同步 + N-9 周期绝对坐标纠偏 |
+| 房间大厅 2.0 | ✅ | 建房 / 密码房 / 权限分级（房主/副房主/成员/观战者）/ 120s 断线席位保留 / 设置持久化 |
+| Mod 一致性同步 | ✅ | manifest 扫描指纹对比 / 缺失分块传输暂存（`SimSync_Stage`）/ SHA256 校验 / 开局阻断 |
 | 共同旅行 | ✅ | 主机正常旅行全员自动跟随（游戏原生 API）、分级超时、时钟锁定防漂移 |
-| Windows 启动器 | ✅ | 房间流程 GUI、源码优先自启动、直启游戏按钮、连接质量显示 |
-| 网络层稳定性 | ✅ | 看门狗自愈、主线程消息预算、周期性权威刷新（eventual consistency） |
-| 安全加固 | ✅ | HMAC 握手 / 握手前帧策略 / pickle 白名单 / 路径穿越防护 / 存档块校验（Gemini 多轮安全复审） |
-| 真机双机回归 | 🔧 | v9.30 计划：私密房 / 断线重连 / 主机迁移 / 存档同步四链路回归 |
+| Windows 启动器 | ✅ | 房间流程 GUI、源码优先自启动、观战切换、待应用 Mod 确认、连接质量显示 |
+| 网络与性能 | ✅ | 真 QoS 低优 100ms 合批 / 消息级 zlib 压缩 / 增量 `world_snapshot` / 看门狗自愈 / 周期权威刷新 |
+| 安全加固 | ✅ | HMAC 对称派生 / 握手前 JSON 首选白名单 / pickle 白名单 / 路径穿越防护 / 限流封禁 |
+| 真机双机回归 | 🔧 | 已完成 27 套虚拟全量测试与 CI 接入；真实双机四链路待实机回归（见 `docs/双机验证清单.md`） |
 
-规划全貌见 [docs/ROADMAP_V10.md](docs/ROADMAP_V10.md)（v9.30 修复波 → v9.40 房间 2.0 → v9.50 Mod 同步 → … → v10.0 正式版）。
+规划全貌见 [docs/ROADMAP_V10.md](docs/ROADMAP_V10.md)（v9.30 修复波 → v9.40 房间 2.0 → v9.50 Mod 同步 → v9.80 性能优化已落地；后续 v9.60/v9.70/v9.90 → v10.0）。
 
 ## 📁 目录结构
 
@@ -45,6 +44,8 @@ D:\Sims4-Multiplayer-Dev\
 │   ├── stats_sync.py      ← 属性同步
 │   ├── buy_sync.py        ← 购买模式同步
 │   ├── interaction_sync.py← 互动同步
+│   ├── mod_sync.py        ← v9.50 Mod 清单对比与安全分发
+│   ├── v10_data_structures.py ← v9.40~v9.80 权威数据结构定义
 │   ├── local_ops_filter.py← 本地操作过滤（防重复执行）
 │   ├── event_system.py    ← 事件系统
 │   └── reload_service.py  ← 热重载服务
@@ -138,13 +139,13 @@ cd D:\Sims4-Multiplayer-Dev && bash build.sh
 
 ## 🧪 验证
 
-- ✅ 虚拟测试套件（tools/）：协议 / 大厅 / API 形状校验（30 断言防"虚拟绿、游戏炸"），千轮级稳定性研究工程化
+- ✅ 虚拟测试套件（`tools/run_all_virtual_tests.py`，27 套件）：端到端 TCP/UDP 回环 / 房间 2.0 / Mod 同步 / QoS 与压缩 / API 形状校验，并接入 GitHub Actions CI（`.github/workflows/ci.yml`）
 - ✅ API 审计：全部游戏 API 对照反编译 pyc 实证存在（Vector3 / Location.clone / get_mood / send_travel_switch_to_zone_op 等）
-- ⏳ 真机双机回归：v9.30 里程碑（见 docs/双机验证清单.md）
+- ⏳ 真机双机回归：待在 Windows 实机环境按 [docs/双机验证清单.md](docs/双机验证清单.md) 走通四链路
 
 ## ⚠️ 已知问题
 
-见 [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)：基于 v9.22 全量审查（16 模块 + 启动器，约 8600 行），P0×16 / P1×28 / P2×40+，v9.19–v9.28 已消化其中大部分，剩余项在 v9.30 修复波清零。
+见 [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)：基于 v9.22 全量审查（P0×16 / P1×28 / P2×40+），已于 v9.30–v9.80 修复全部阻塞级安全、网络、存档、并发与启动器问题；剩余协议演进与反作弊项规划至 v9.70/v9.90。
 
 ## 📚 学习笔记要点
 
@@ -165,6 +166,7 @@ uncompyle6.exe simulation/services/cheat_service.pyc > out.py
 
 ## 更新日志
 
+- 2026-12-12（v9.30–v9.80）：全量升级——① **v9.30 修复波**：P0/P1 全清（私密房 HMAC 对称派生 S-1/S-2、迁移清理与赢家 IP S-3/S-4、流式读盘与路径白名单 S-6/S-7/M-5、hello 限流断连 S-8、D-1/N-3/N-4/N-5/N-8/H-1..H-10、启动器 5 处重名方法合并与原子命令桥 A-1..A-41）；② **v9.40 房间 2.0**：`ROLE_HOST/SUBHOST/MEMBER/SPECTATOR` 权限层级、观战写拦截与门槛豁免、120s 断线保留席位、`room_list` 快照、`mp_room_persist.json`；③ **v9.50 Mod 同步**：新增 `src/multimod/mod_sync.py`，支持 Mods SHA256 清单比对、分块暂存 `Mods/SimSync_Stage/`、开局阻断与重启前安全应用；④ **v9.80 网络与性能**：真实 QoS 低优 100ms 合批、N-9 每 150 帧绝对坐标纠偏、消息级 zlib 压缩、增量 `world_snapshot`、重连全量状态补发；⑤ 新增 `.github/workflows/ci.yml` 与 4 套虚拟测试（共 27 套件）
 - 2026-09-01：工程化收尾——gitignore 忽略备份文件（\*.bak\*/\*.old），备份保留本地可回滚
 - 2026-08-20（v9.28）：存档块接收校验（Gemini 安全复审）——块序号范围校验 / 64KB 数据长度上限 / 重复块幂等，配合 MAX_FRAME_SIZE / HMAC 先验签 / pickle 白名单 / 队列 4096
 - 2026-08-20（v9.27）：Gemini 架构审查落地——① 离线级联结算：补 on_client_disconnect 级联清理（旅行 ack / 存档缓存），剩余成员全确认自动推进旅行；② 主机迁移保留房间设置（私密房迁移后不丢密码）；③ 成员表最小锁（检查-修改原子化）

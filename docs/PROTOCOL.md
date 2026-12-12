@@ -48,23 +48,39 @@
 - 房间无密码时 key 由 nonce 唯一决定（防重放）
 ## 消息总表（37 种）
 
-### 房间/生命周期（14）
+### 房间/生命周期（19）
 | 类型 | 方向 | 字段 | 用途 |
 |:-----|:-----|:-----|:-----|
-| `hello` | C→H | name, password, proto_version, client_nonce | 加入房间握手（v9.12 加版本；v9.16 加 client_nonce 密钥交换）|
-| `welcome` | H→C | player_id, proto_version, host_nonce | 分配 ID + 协议确认（v9.16 加 host_nonce 密钥交换）|
-| `lobby` | H→C | members, save_sync_phase, start_granted, room_code | 房间状态广播 |
+| `hello` | C→H | name, password, proto_version, client_nonce, role, room_code | 加入房间握手（v9.12 版本；v9.16 client_nonce；v9.40 角色/房间码）|
+| `welcome` | H→C | player_id, proto_version, host_nonce, seat_restored, role | 分配 ID + 协议确认 + 密钥交换 + 席位恢复标记 |
+| `lobby` | H→C | members, generation, save_sync_phase, start_granted, room_code | 房间状态广播 |
 | `ready` | C→H | ready | 准备状态 |
 | `in_lot` | C→H | in_lot | 进图状态 |
 | `heartbeat` | C→H | pid | 心跳保活 |
 | `leave` | C→H | - | 离开房间 |
 | `kicked` | H→C | reason | 被踢 |
-| `join_rejected` | H→C | reason | 加入被拒（密码错）|
+| `join_rejected` | H→C | reason | 加入被拒（密码错/房间码错/冷却期）|
 | `version_mismatch` | H→C | client_ver, host_ver | 协议版本不兼容（v9.12）|
 | `start_game` | H→C | - | 开始游戏 |
 | `game_start` | H→C | - | 游戏开始广播 |
 | `members` / `members_ack` | H↔C | - | 成员同步确认 |
 | `lobby_join` | C→H | - | 加入请求 |
+| `room_list_req` | C→H | - | 请求房间大厅列表（v9.40）|
+| `room_list` | H→C | rooms | 返回 `RoomListEntry` 列表（含人数/密码/mods_hash/状态）（v9.40）|
+| `spectator_join` | C→H | spectator | 切换观战身份声明（v9.40，观战者只读豁免门槛）|
+| `perm_grant` | H→ALL | player_id, role | 授予/变更成员权限角色（0房主/1副房主/2成员/3观战）（v9.40）|
+| `seat_reserved` | H→C | player_id, ttl, expire_ts | 断线/心跳超时 120s 席位保留通知（v9.40）|
+
+### Mod 一致性校验与分发（7，v9.50）
+| 类型 | 方向 | 字段 | 用途 |
+|:-----|:-----|:-----|:-----|
+| `mods_manifest_req` | C→H | - | 客机请求房主 Mod 清单 |
+| `mods_manifest` | H→C | manifest (`ModManifest`) | 下发房主 `Mods/` 指纹 manifest（小文件全量 / 大文件首尾采样哈希）|
+| `mods_mismatch` | C→H | missing, extra, different, manifest_hash | 客机上报本地 Mod 差异 |
+| `mods_chunk_req` | C→H | rel_path | 客机请求分发缺失/不一致的 Mod |
+| `mods_chunk` | H→C | rel_path, index, total, total_bytes, data | 房主流式发送 Mod 分块 |
+| `mods_chunk_done` | H→C | rel_path, total_bytes, sha256 | Mod 传输完成，客机校验 SHA256 后暂存至 `Mods/SimSync_Stage/` |
+| `mods_sync_done` | H→ALL | manifest_hash | 全员（非观战）Mod 一致性确认 |
 
 ### 旅行/场景切换（7）
 | 类型 | 方向 | 字段 | 用途 |
@@ -157,7 +173,9 @@
 `welcome`、`kicked`、`start_game`、`clock`、`save_sync_req`、`save_chunk`、
 `save_chunk_done`、`save_sync_done`、`travel_go`、`travel_all_arrived`、
 `travel_missing`、`travel_follow`、`host_migrated`、`version_mismatch`、
-`join_rejected`、`world_snapshot`
+`join_rejected`、`world_snapshot`、`lobby`、`travel_req`、`perm_grant`、
+`seat_reserved`、`room_list`、`mods_manifest`、`mods_chunk`、
+`mods_chunk_done`、`mods_sync_done`
 
 > v9.22 修复：原列表中 `clock_sync` 是笔误（线上消息类型为 `clock`）——
 > 白名单此前从未对时钟消息生效，恶意客机可改主机时间。
@@ -201,4 +219,10 @@ socket 粒度加锁（`_get_send_lock`），连接结束时 `_drop_send_lock` �
 > v9.21 的强化均为**同协议版本内的收端校验与流控**（不改帧格式、不改消息语义），
 > 因此 `PROTO_VERSION` 保持 2，与 v9.20.x 客户端互通。
 
-| `world_snapshot` | host→client | 登录全量快照（时间/位置/资金），新成员加入时立即对齐 |
+| `world_snapshot` | host→client | 登录/重连全量或增量快照（clock_speed/positions/funds，支持 `incremental` diff 与消息级 zlib `_z` 压缩）|
+
+### v9.80 网络与性能增强（同 PROTO_VERSION=2 内兼容演进）
+- **真 QoS 合批**：`prio >= 2`（如 `sim_pos`）进入 `_pending_low` 缓冲，每 100ms 由 `_flush_low_prio()` 合并为 `batch` 发送。
+- **周期绝对坐标重同步（N-9）**：`sync.py` 每 150 帧强制发一次绝对 `position`，防止 `delta_q` 累加漂移。
+- **消息级 zlib 压缩**：超过 `COMPRESS_THRESHOLD=512` 字节的大载荷（`world_snapshot`/`stats_sync`/`lobby`/`mods_manifest`）压缩为 `{"type", "_z": bytes}`，收端先验 `HOST_ONLY_TYPES` 再解压（限 `MAX_FRAME_SIZE` 防 zip 炸弹）。
+- **增量 `world_snapshot` 与重连重对齐**：新接入/重连全量下发 `world_snapshot` + 重置位置基准 + 续传挂起存档/权限状态；后续按变更字段发 `incremental=True` diff。
