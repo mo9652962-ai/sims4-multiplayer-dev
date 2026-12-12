@@ -27,6 +27,7 @@ sys.modules['autonomy.settings'] = type('settings', (), {})
 sys.modules['sims4.resources'] = type('resources', (), {})
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+os.environ["SIMSYNC_ALLOW_SELF"] = "1"
 from multimod import network
 
 pc = fc = 0
@@ -41,6 +42,7 @@ def check(name, cond, note=""):
 network._log = lambda msg: None
 network._notify = lambda msg: None
 network._ensure_alarm = lambda: None
+_ORIG_SEND_JSON = network._send_json
 
 from multimod import lobby
 class Net:
@@ -171,6 +173,11 @@ except Exception:
 print()
 print('[C] 真实 TCP 批处理闭环')
 TEST_PORT = 19420
+lb.network = network
+network._send_json = _ORIG_SEND_JSON
+network._clients.clear()
+network._hmac_keys.clear()
+network._conn_nonces.clear()
 # host 起 server
 network._is_host = True
 network._my_player_id = 0
@@ -181,18 +188,20 @@ time.sleep(1.0)
 network._is_host = False
 cli_thread = threading.Thread(target=network._client_thread, args=('127.0.0.1', TEST_PORT), daemon=True)
 cli_thread.start()
-time.sleep(1.5)
+time.sleep(1.2)
 ok_conn = network._client_socket is not None
 check('client 连接成功', ok_conn)
 
 if ok_conn:
-    # client 批量发送 3 条（hello + 2 chat）→ host 收到 batch 拆包
-    # 先消费 welcome
+    # 完成 hello -> welcome 双向 HKDF 握手
     network._is_host = True
     network._process_incoming()
+    time.sleep(0.3)
     network._is_host = False
-    # client 用真实发送（_send_batch → 真实 _send_json）
-    network._send_json = _real_send_impl
+    network._process_incoming()
+    time.sleep(0.2)
+    # client 用真实 _send_json（带会话 HMAC 签名）发 batch
+    network._send_json = _ORIG_SEND_JSON
     network._send_batch(network._client_socket, [
         {"type": "chat", "from": "批量客户端", "text": "b1"},
         {"type": "chat", "from": "批量客户端", "text": "b2"}])

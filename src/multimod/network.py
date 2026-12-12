@@ -19,6 +19,7 @@ import pickle  # v9.23: _SafeUnpickler 基类
 import binascii  # v9.15: CRC32 帧校验（Ethernet FCS 标准）
 import hmac as _hmac_mod  # v9.16: HMAC 消息签名（RFC 2104——跨网防伪造/篡改）
 import hashlib
+import zlib  # v9.80: 大载荷消息级压缩
 
 
 # ============ v9.23: 安全反序列化（防 pickle RCE） ============
@@ -129,8 +130,24 @@ HOST_ONLY_TYPES = frozenset([
     "save_chunk", "save_chunk_done", "save_sync_done", "travel_go",
     "travel_all_arrived", "travel_missing", "host_migrated",
     "version_mismatch", "join_rejected", "world_snapshot",
-    "travel_follow",
+    "travel_follow", "lobby", "travel_req",  # v9.30 N-3: 补齐遗漏
+    "perm_grant", "seat_reserved", "room_list",  # v9.40 房间 2.0
+    "mods_manifest", "mods_chunk", "mods_chunk_done", "mods_sync_done",  # v9.50 Mod 同步
 ])
+
+# v9.40: 观战者禁止发送的状态修改消息，仅允许控制/只读/聊天类消息
+_SPECTATOR_ALLOWED_TYPES = frozenset([
+    "hello", "heartbeat", "leave", "ping", "pong", "chat",
+    "room_list_req", "spectator_join",
+    "mods_manifest_req", "mods_mismatch", "mods_chunk_req",
+    "save_sync_ack", "save_resend_req",
+])
+
+# v9.80: 消息级压缩配置 + 增量快照基线
+COMPRESS_THRESHOLD = 512
+_COMPRESSIBLE_TYPES = frozenset(["world_snapshot", "stats_sync", "lobby", "mods_manifest"])
+_last_snapshots = {}  # pid -> 上次发送的快照基准（增量 world_snapshot 用）
+_pending_hello_password = ""  # v9.30 S-1: 记录最近一次 hello 发送的密码
 
 # v9.12: 协议版本协商（研究: MCP handshake / QUIC RFC 9368 兼容协商）
 # 握手时客户端发 PROTO_VERSION，host 校验：不兼容 → version_mismatch 拒绝（防旧 mod 连新 host 错乱）
@@ -190,6 +207,66 @@ def _notify(text):
         _log("notify failed: {}".format(e))
 
 
+_notify_q = queue.Queue()
+
+
+def notify_async(text):
+    """v9.30 H-10: 线程安全的游戏内通知（入队，由主线程 alarm/on_tick 冲刷）"""
+    try:
+        _notify_q.put(text)
+    except Exception:
+        pass
+
+
+def _flush_notify():
+    """在游戏主线程冲刷异步通知队列"""
+    while True:
+        try:
+            text = _notify_q.get_nowait()
+        except queue.Empty:
+            break
+        try:
+            _notify(text)
+        except Exception:
+            pass
+
+
+def _maybe_compress_payload(payload):
+    """v9.80: 对大载荷自动 zlib 压缩（帧头保持 v2 44B，_SafeUnpickler 仅需 bytes）。"""
+    try:
+        if not isinstance(payload, dict) or "_z" in payload:
+            return payload
+        mtype = payload.get("type")
+        if mtype not in _COMPRESSIBLE_TYPES:
+            return payload
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(raw) <= COMPRESS_THRESHOLD:
+            return payload
+        comp = zlib.compress(raw, 6)
+        if len(comp) + 32 < len(raw):
+            return {"type": mtype, "_z": comp}
+    except Exception:
+        pass
+    return payload
+
+
+def _decompress_payload(data):
+    """v9.80: 解压消息级 zlib 载荷（限制解压上限防 zip 炸弹）。"""
+    if not isinstance(data, dict) or "_z" not in data:
+        return data
+    comp = data.get("_z")
+    if not isinstance(comp, (bytes, bytearray)):
+        return data
+    decomp = zlib.decompressobj()
+    raw = decomp.decompress(comp, MAX_FRAME_SIZE + 1)
+    if len(raw) > MAX_FRAME_SIZE or decomp.unconsumed_tail:
+        raise ValueError("compressed payload exceeds MAX_FRAME_SIZE")
+    unpacked = json.loads(raw.decode("utf-8"))
+    if not isinstance(unpacked, dict):
+        raise ValueError("decompressed payload is not dict")
+    return unpacked
+
+
 def _process_incoming():
     """处理收到的消息（游戏主线程调用）
 
@@ -220,6 +297,22 @@ def _process_incoming():
             if _is_host and mtype in HOST_ONLY_TYPES and sender_pid not in (None, 0):
                 _log("dropped host-only msg {} from client pid={}".format(mtype, sender_pid))
                 continue
+            # v9.80: 解压压缩载荷（白名单检查之后执行，防未授权 zip 炸弹）
+            if "_z" in data:
+                data = _decompress_payload(data)
+                mtype = data.get("type")
+                if _is_host and mtype in HOST_ONLY_TYPES and sender_pid not in (None, 0):
+                    _log("dropped host-only msg {} from client pid={}".format(mtype, sender_pid))
+                    continue
+            # v9.40: 观战者禁止发送状态变更消息（只能读/聊天/心跳/mod 同步）
+            if _is_host and sender_pid not in (None, 0) and mtype not in _SPECTATOR_ALLOWED_TYPES:
+                try:
+                    from multimod import lobby
+                    if lobby.is_spectator(sender_pid):
+                        _log("dropped spectator write msg {} from pid={}".format(mtype, sender_pid))
+                        continue
+                except Exception:
+                    pass
             # v9.13: batch 帧拆开逐个处理（研究: 消息合并——TCP 小消息批处理）
             # v9.21 P0-3: 防 batch 炸弹——① 拒绝嵌套 batch（否则可指数展开）
             # ② msgs 条数上限 ③ 展开时尊重队列上限（防单帧把队列打爆）
@@ -283,10 +376,10 @@ def _process_incoming():
                 except Exception as e:
                     _log("sync process error: {}".format(e))
             elif mtype == "money_sync":
-                # v8.2: 金钱同步（研究: household.funds API）
+                # v8.2 + D-1: 金钱同步（客机校验发送者权威，防非房主改钱）
                 try:
                     from multimod import money_sync
-                    money_sync.process_message(data)
+                    money_sync.process_message(data, sender_pid=sender_pid)
                 except Exception as e:
                     _log("money sync err: {}".format(e))
             elif mtype == "stats_sync":
@@ -365,9 +458,10 @@ def _process_incoming():
                 except Exception as e:
                     _log("buy_sync err: {}".format(e))
             elif mtype == "world_snapshot":
-                # v9.17: 登录全量快照——加入时立即对齐世界状态
+                # v9.17 + v9.80: 登录全量/增量快照——对齐世界状态（支持增量 diff 合并）
                 try:
-                    _log("world snapshot received ({} fields)".format(len(data)))
+                    _log("world snapshot received ({} fields, inc={})".format(
+                        len(data), bool(data.get("incremental", False))))
                     if "clock_speed" in data:
                         from multimod import clock_sync
                         clock_sync.apply_remote_clock(int(data["clock_speed"]))
@@ -376,16 +470,30 @@ def _process_incoming():
                         sync.process_snapshot(data["positions"])
                     if "funds" in data:
                         from multimod import money_sync
-                        money_sync.process_message({"type": "money_sync", "funds": data["funds"]})
+                        money_sync.process_message(
+                            {"type": "money_sync", "funds": data["funds"]},
+                            sender_pid=sender_pid,
+                        )
                 except Exception as e:
                     _log("world_snapshot err: {}".format(e))
+            elif mtype in ("mods_manifest_req", "mods_manifest", "mods_mismatch",
+                           "mods_chunk_req", "mods_chunk", "mods_chunk_done",
+                           "mods_sync_done"):
+                # v9.50: Mod 一致性校验与分发消息
+                try:
+                    from multimod import mod_sync
+                    mod_sync.process_message(data, sender_pid=sender_pid)
+                except Exception as e:
+                    _log("mod_sync process error: {}".format(e))
             elif mtype in ("hello", "welcome", "lobby", "ready", "in_lot",
                            "save_sync_req", "save_sync_ack", "save_sync_done",
                            "game_start", "members", "members_ack", "start_game",
                            "lobby_join", "heartbeat", "leave", "kicked",
                            "join_rejected", "version_mismatch", "save_chunk",
-                           "save_chunk_done", "save_resend_req"):
-                # 房间系统消息（M3d）：交给 lobby 模块处理
+                           "save_chunk_done", "save_resend_req",
+                           "room_list_req", "room_list", "spectator_join",
+                           "perm_grant", "seat_reserved"):
+                # 房间系统消息（M3d + v9.40 房间 2.0）：交给 lobby 模块处理
                 try:
                     from multimod import lobby
                     lobby.process_message(data, sender_pid)
@@ -625,6 +733,7 @@ def _check_zone_change():
 
 def _process_alarm_callback(_alarm_handle):
     """周期检查消息队列 + 进图状态上报 + 启动器命令桥 + 心跳检查（必须主线程）"""
+    _flush_notify()  # v9.30 H-10: 冲刷工作线程通知
     _process_incoming()
     _send_ping()  # v9.14: 主动 ping 测 RTT（连接健康监控）
     _check_lot_status()  # M3d: 进图门槛检测
@@ -633,6 +742,7 @@ def _process_alarm_callback(_alarm_handle):
     _periodic_state_refresh()  # v9.23: 周期状态自愈
     _network_watchdog()  # v9.23: 网络线程看门狗
     _check_zone_change()  # v9.24: 主机游戏内旅行检测
+    _flush_low_prio()  # v9.80 N-1: 低优先级消息合批冲刷
     return True  # 持续循环
 
 
@@ -642,6 +752,7 @@ def _on_tick_callback():
     由 core_hooks._on_game_tick() 每 500ms 调用一次。
     与 _process_alarm_callback 等效，但不依赖 TimeService。
     """
+    _flush_notify()  # v9.30 H-10
     _process_incoming()
     _send_ping()
     _check_lot_status()
@@ -650,6 +761,7 @@ def _on_tick_callback():
     _periodic_state_refresh()  # v9.23
     _network_watchdog()  # v9.23
     _check_zone_change()  # v9.24
+    _flush_low_prio()  # v9.80 N-1
 
 
 # ============ M3d 增强: 心跳检查（主机侧，每 500ms 由 alarm 调用） ============
@@ -822,13 +934,54 @@ def _get_send_lock(sock):
     return lock
 
 
+_pending_low = {}                      # id(sock) -> (sock, [payload, ...])
+_pending_low_lock = threading.Lock()
+_low_flush_timer = None
+LOW_PRIO_FLUSH_INTERVAL = 0.1
+
+
 def _drop_send_lock(sock):
-    """v9.21 P0-1: 连接结束时清理该 socket 的发送锁（防泄漏）。"""
+    """v9.21 P0-1: 连接结束时清理该 socket 的发送锁与低优缓冲（防泄漏）。"""
     try:
         with _send_locks_guard:
             _send_locks.pop(id(sock), None)
     except Exception:
         pass
+    try:
+        with _pending_low_lock:
+            _pending_low.pop(id(sock), None)
+    except Exception:
+        pass
+
+
+def _schedule_low_flush():
+    """确保低优先级队列在 100ms 内触发合批发送。"""
+    global _low_flush_timer
+    if _low_flush_timer is not None:
+        return
+    try:
+        t = threading.Timer(LOW_PRIO_FLUSH_INTERVAL, _flush_low_prio)
+        t.daemon = True
+        _low_flush_timer = t
+        t.start()
+    except Exception:
+        _low_flush_timer = None
+
+
+def _flush_low_prio():
+    """v9.30 N-1 / v9.80: 100ms 冲刷一次低优消息（调用 _send_batch 合并帧）。"""
+    global _low_flush_timer
+    with _pending_low_lock:
+        _low_flush_timer = None
+        items = list(_pending_low.values())
+        _pending_low.clear()
+    for sock, payloads in items:
+        if sock is None or not payloads:
+            continue
+        try:
+            _send_batch(sock, payloads)
+        except Exception:
+            pass
 
 
 def _release_pid(player_id):
@@ -849,19 +1002,26 @@ def _release_pid(player_id):
 def _send_json(sock, payload, prio=1):
     """发送消息（v7.2: pickle 二进制 + 8 字节长度前缀，ts4mp 同款）
 
-    协议: struct.pack('>Q', len(data)) + pickle.dumps(dict)
-    相比 JSON 行协议: ~3-5× 快，体积更小，自动处理 Python 类型
-    风险: pickle 不可信数据有反序列化风险——本 mod 仅局域网信任对端（同 ts4mp）
-    v9.15: 帧加 CRC32 校验（研究: Ethernet FCS——CRC-32 0x04C11DB7 标准）
-    v9.16: 帧加 HMAC-SHA256 签名（研究: RFC 2104——跨网防伪造/篡改）
-    帧格式: [8长度][4CRC32][32 HMAC][pickle]（44 字节头）
-    v9.15: prio 消息优先级（研究: pvigier 多流分离——QoS 分级）
-    0=紧急(状态关键,直发) 1=普通(默认) 2=低优(位置等,可批处理)
+    协议: struct.pack('>QI', len(data), crc) + sig(32B) + pickle.dumps(dict)
+    v9.15: 帧加 CRC32 校验 + HMAC-SHA256 签名（44 字节头）
+    v9.80:
+      - prio 消息优先级真实生效: prio>=2 入 100ms 合批器（_pending_low → _send_batch）
+      - 大载荷消息级 zlib 压缩（COMPRESS_THRESHOLD）
     """
     try:
+        if prio >= 2 and sock is not None:
+            with _pending_low_lock:
+                bucket = _pending_low.get(id(sock))
+                if bucket is None:
+                    _pending_low[id(sock)] = (sock, [payload])
+                else:
+                    bucket[1].append(payload)
+                _schedule_low_flush()
+            return True
         import pickle
         from struct import pack
-        data = pickle.dumps(payload)
+        wire_payload = _maybe_compress_payload(payload)
+        data = pickle.dumps(wire_payload)
         crc = binascii.crc32(data) & 0xffffffff
         # v9.16: 按目标选会话密钥签名（多客户端各自独立）
         # host 端: 按目标 pid 反查；client 端: 用自己的 key（socket 不在 host _clients）
@@ -912,6 +1072,7 @@ def _broadcast(payload, exclude=None, tags=None):
                     return  # 跳过纯本地事件，不广播
             except Exception:
                 pass
+        msg_prio = 2 if (isinstance(payload, dict) and payload.get("type") == "sim_pos") else 1
         if _is_host:
             # v9.23: 加锁获取客户端快照（防并发断连/接入时字典变更异常）
             with _clients_lock:
@@ -920,12 +1081,24 @@ def _broadcast(payload, exclude=None, tags=None):
                 if pid == exclude:
                     continue
                 try:
-                    _send_json(sock, payload)
+                    if msg_prio == 1:
+                        _send_json(sock, payload)
+                    else:
+                        try:
+                            _send_json(sock, payload, prio=msg_prio)
+                        except TypeError:
+                            _send_json(sock, payload)
                 except Exception:
                     pass
         else:
             if _client_socket is not None:
-                _send_json(_client_socket, payload)
+                if msg_prio == 1:
+                    _send_json(_client_socket, payload)
+                else:
+                    try:
+                        _send_json(_client_socket, payload, prio=msg_prio)
+                    except TypeError:
+                        _send_json(_client_socket, payload)
     except Exception as e:
         _log("broadcast error: {}".format(e))
 
@@ -947,30 +1120,45 @@ def _send_clock_broadcast(speed):
 DISCOVERY_PORT = 7656           # UDP 发现端口（独立于 TCP 7655）
 DISCOVERY_MAGIC = "S4S_DISC"    # 消息魔数防串扰
 _discovery_socket = None
-_discovery_running = False
-_discovered_rooms = {}          # host_ip -> {room_code, players, ts}
+_disc_rx_socket = None
+_discovery_running = False      # 向后兼容既有测试标志
+_disc_tx_running = False        # v9.30 N-6: 房主广播启停独立标志
+_disc_rx_running = False        # v9.30 N-6: 客机监听启停独立标志
+_discovered_rooms = {}          # host_ip -> {room_code, players, max_players, has_password, mods_hash, state, ts}
 
 
 def _start_host_discovery():
-    """房主开始广播房间存在（每 5s 一次）"""
-    global _discovery_socket, _discovery_running
-    if _discovery_running:
+    """房主开始广播房间存在（每 5s 一次，含 v9.40/v9.50 房间大厅列表字段）"""
+    global _discovery_socket, _discovery_running, _disc_tx_running
+    if _disc_tx_running:
         return
+    _disc_tx_running = True
     _discovery_running = True
     import threading
 
     def _loop():
-        global _discovery_socket
+        global _discovery_socket, _disc_tx_running
         try:
             _discovery_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             _discovery_socket.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-            while _discovery_running:
+            while _disc_tx_running:
                 try:
                     from multimod import lobby
+                    mods_hash = ""
+                    try:
+                        from multimod import mod_sync
+                        mods_hash = mod_sync.get_host_manifest_hash()
+                    except Exception:
+                        pass
                     payload = json.dumps({
                         "magic": DISCOVERY_MAGIC,
                         "room_code": lobby.ROOM_CODE,
                         "players": len(lobby._members),
+                        "max_players": getattr(lobby, "MAX_PLAYERS", 8),
+                        "has_password": (getattr(lobby, "ROOM_VISIBILITY", "public") == "private"),
+                        "mods_hash": mods_hash,
+                        "state": getattr(lobby, "_save_sync_phase", "waiting"),
+                        "room_port": _host_port,
                         "name": lobby._get_player_name(),
                         "ts": time.time(),
                     }).encode("utf-8")
@@ -980,6 +1168,8 @@ def _start_host_discovery():
                 time.sleep(5)
         except Exception as e:
             _log("discovery loop error: {}".format(e))
+        finally:
+            _disc_tx_running = False
 
     threading.Thread(target=_loop, daemon=True).start()
     _log("host discovery started on UDP :{}".format(DISCOVERY_PORT))
@@ -987,22 +1177,23 @@ def _start_host_discovery():
 
 def start_client_discovery():
     """加入者开始监听局域网房间广播"""
-    global _discovery_socket, _discovery_running
-    if _discovery_running:
+    global _disc_rx_socket, _discovery_running, _disc_rx_running
+    if _disc_rx_running and _discovery_running:
         return
+    _disc_rx_running = True
     _discovery_running = True
     import threading
 
     def _listen():
-        global _discovery_socket
+        global _disc_rx_socket, _disc_rx_running
         try:
-            _discovery_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            _discovery_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            _discovery_socket.bind(("", DISCOVERY_PORT))
-            _discovery_socket.settimeout(1.0)
-            while _discovery_running:
+            _disc_rx_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            _disc_rx_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            _disc_rx_socket.bind(("", DISCOVERY_PORT))
+            _disc_rx_socket.settimeout(1.0)
+            while _disc_rx_running and _discovery_running:
                 try:
-                    data, addr = _discovery_socket.recvfrom(1024)
+                    data, addr = _disc_rx_socket.recvfrom(2048)
                     try:
                         msg = json.loads(data.decode("utf-8"))
                         if msg.get("magic") == DISCOVERY_MAGIC:
@@ -1013,12 +1204,17 @@ def start_client_discovery():
                             _discovered_rooms[host_ip] = {
                                 "room_code": raw_code,
                                 "players": int(msg.get("players", 0) or 0),
+                                "max_players": int(msg.get("max_players", 8) or 8),
+                                "has_password": bool(msg.get("has_password", False)),
+                                "mods_hash": str(msg.get("mods_hash", ""))[:16],
+                                "state": str(msg.get("state", "waiting"))[:24],
+                                "room_port": int(msg.get("room_port", DEFAULT_PORT) or DEFAULT_PORT),
                                 "name": raw_name,
                                 "ts": time.time(),
                             }
                             _log("discovered room at {}: {} ({}人) code={}".format(
-                                host_ip, msg.get("name", "?"), msg.get("players", 0),
-                                msg.get("room_code", "")))
+                                host_ip, raw_name, _discovered_rooms[host_ip]["players"],
+                                raw_code))
                     except Exception:
                         pass
                 except socket.timeout:
@@ -1027,14 +1223,25 @@ def start_client_discovery():
                     _log("discovery listen error: {}".format(e))
         except Exception as e:
             _log("discovery listen fatal: {}".format(e))
+        finally:
+            _disc_rx_running = False
+            try:
+                if _disc_rx_socket is not None:
+                    _disc_rx_socket.close()
+            except Exception:
+                pass
 
     threading.Thread(target=_listen, daemon=True).start()
     _log("client discovery listening on UDP :{}".format(DISCOVERY_PORT))
 
 
 def get_discovered_rooms():
-    """返回发现的房间列表（供启动器显示）"""
-    return {ip: v for ip, v in _discovered_rooms.items() if time.time() - v.get("ts", 0) < 20}
+    """返回发现的房间列表（v9.30 N-7: 顺便清理 20s 过期项防无界增长）"""
+    now = time.time()
+    for ip in list(_discovered_rooms.keys()):
+        if now - _discovered_rooms[ip].get("ts", 0) >= 20:
+            _discovered_rooms.pop(ip, None)
+    return dict(_discovered_rooms)
 
 
 def _recv_loop(sock, is_client=False, player_id=None):
@@ -1084,24 +1291,25 @@ def _recv_loop(sock, is_client=False, player_id=None):
                     _log("frame CRC mismatch ({}B), dropped".format(frame_len))
                     continue
                 try:
-                    # v9.23: 安全反序列化（限制类加载白名单——防 pickle RCE）。
-                    # 未认证连接（_key is None）也能安全反序列化基础类型，
-                    # 但业务消息白名单在下方拦截（只允许 hello/welcome）。
-                    msg = _safe_loads(frame_data)
-                    # v9.22 P1: 未认证连接（会话密钥未派生）帧上限——握手前只接受
-                    # ≤4KB 的帧，超大帧直接丢弃。
-                    # v9.23: 未认证连接只允许 hello/welcome——其余业务消息
-                    # （money_sync/sim_pos 等）直接丢弃，防未认证注入游戏状态。
+                    # v9.22 P1 / v9.30 N-5: 未认证连接（_key is None）帧大小上限 4KB + JSON 优先解析
+                    # （先检查帧长度再尝试 JSON 解码，兼容旧端 pickle 握手帧），只允许 hello/welcome。
                     if _key is None:
                         if frame_len > _PRE_AUTH_MAX_FRAME:
                             _log("pre-auth oversized frame dropped ({}B)".format(frame_len))
                             continue
+                        try:
+                            msg = json.loads(frame_data.decode("utf-8"))
+                        except Exception:
+                            msg = _safe_loads(frame_data)
                         if not isinstance(msg, dict):
                             _log("pre-auth non-dict frame dropped")
                             continue
                         if msg.get("type") not in ("hello", "welcome"):
                             _log("pre-auth non-handshake msg dropped: {}".format(msg.get("type")))
                             continue
+                    else:
+                        # v9.23: 安全反序列化（限制类加载白名单——防 pickle RCE）
+                        msg = _safe_loads(frame_data)
                     # v9.21 P0-4: 入站队列上限——对端异常高频发送/洪泛时，
                     # 无界队列会吃满内存（主线程 alarm 每 500ms 才消费一次）。
                     # 超限丢弃最新消息并记日志（保留已排队的旧消息，避免状态断裂）。
@@ -1152,6 +1360,7 @@ def _recv_loop(sock, is_client=False, player_id=None):
                 # v9.22: 连接级 nonce + 反向索引同步清理（防泄漏/错查）
                 _conn_nonces.pop(player_id, None)
                 _sock_pid_index.pop(id(sock), None)
+                _last_snapshots.pop(player_id, None)
                 disconnected = True
         if disconnected:
             try:
@@ -1197,42 +1406,67 @@ def _handle_client(conn, addr):
         _log("handle client error: {}".format(e))
 
 
-def _send_world_snapshot(sock):
-    """v9.17: 登录全量快照——新客户端加入时立即对齐当前世界状态
-
-    研究（2026-08-05）: Minecraft 登录发 chunk / Unreal late joiner replication /
-    Rune stateSync——late join 需要初始全量状态，否则新成员要等各同步模块
-    逐个广播（10-30s）才能看到完整世界。
-    """
+def build_world_snapshot(prev=None, incremental=False):
+    """v9.17 + v9.80: 收集全量或增量 world_snapshot 载荷。"""
+    full = {"ts": time.time()}
     try:
-        snap = {"type": "world_snapshot", "ts": time.time()}
-        # 时间速度
-        try:
-            from multimod import clock_sync
-            speed = clock_sync.get_current_speed()
-            if speed is not None:
-                snap["clock_speed"] = int(speed)
-        except Exception:
-            pass
-        # 各 sim 位置
-        try:
-            from multimod import sync
-            pos = sync.collect_snapshot()
-            if pos:
-                snap["positions"] = pos
-        except Exception:
-            pass
-        # 家庭资金
-        try:
-            from multimod import money_sync
-            funds = money_sync.collect_snapshot()
-            if funds is not None:
-                snap["funds"] = int(funds)
-        except Exception:
-            pass
+        from multimod import clock_sync
+        speed = clock_sync.get_current_speed()
+        if speed is not None:
+            full["clock_speed"] = int(speed)
+    except Exception:
+        pass
+    try:
+        from multimod import sync
+        pos = sync.collect_snapshot()
+        if pos:
+            full["positions"] = pos
+    except Exception:
+        pass
+    try:
+        from multimod import money_sync
+        funds = money_sync.collect_snapshot()
+        if funds is not None:
+            full["funds"] = int(funds)
+    except Exception:
+        pass
+
+    if not incremental or not isinstance(prev, dict):
+        snap = dict(full)
+        snap["type"] = "world_snapshot"
+        snap["incremental"] = False
+        return snap, full
+
+    diff = {"type": "world_snapshot", "ts": full["ts"], "incremental": True}
+    changed = False
+    if "clock_speed" in full and full["clock_speed"] != prev.get("clock_speed"):
+        diff["clock_speed"] = full["clock_speed"]
+        changed = True
+    if "funds" in full and full["funds"] != prev.get("funds"):
+        diff["funds"] = full["funds"]
+        changed = True
+    cur_pos = full.get("positions") or {}
+    prev_pos = prev.get("positions") or {}
+    delta_pos = {k: v for k, v in cur_pos.items() if prev_pos.get(k) != v}
+    if delta_pos:
+        diff["positions"] = delta_pos
+        changed = True
+    return (diff if changed else None), full
+
+
+def _send_world_snapshot(sock, incremental=False):
+    """v9.17 + v9.80: 登录全量/增量快照——新加入发全量，后续刷新只发变更 diff。"""
+    try:
+        pid = _sock_to_pid(sock) if _is_host else None
+        prev = _last_snapshots.get(pid) if (incremental and pid is not None) else None
+        snap, full = build_world_snapshot(prev=prev, incremental=incremental)
+        if pid is not None:
+            _last_snapshots[pid] = full
+        if snap is None:
+            return
         _send_json(sock, snap, prio=0)
-        _log("world snapshot sent ({}B, {} positions)".format(
-            len(snap), len(snap.get("positions", {}))))
+        _log("world snapshot sent (inc={}, {} fields, {} positions)".format(
+            bool(snap.get("incremental")), len(snap), len(snap.get("positions", {}))))
     except Exception as e:
         _log("world snapshot error: {}".format(e))
 
@@ -1282,16 +1516,14 @@ def _server_thread(port=DEFAULT_PORT):
                         # 继续接受新连接（不 continue）
                 except Exception as e:
                     _log("dup check error: {}".format(e))
-                # v9.19: 禁止本机自连接（防 auto-apply 连接风暴掩盖真实客机）
-                # 仅允许 --allow-self 调试模式时通过
+                # v9.19 + v9.30 N-4: 禁止本机自连接（非 ALLOW_SELF 调试模式无条件拒绝，防幽灵成员）
                 if addr[0] == "127.0.0.1" and not ALLOW_SELF:
-                    if len(_clients) > 0:
-                        # 已有客机在连 → 拒绝自连接，避免状态混淆
-                        try:
-                            conn.close()
-                        except Exception:
-                            pass
-                        continue
+                    _log("self-connection rejected (set SIMSYNC_ALLOW_SELF=1 for virtual tests)")
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    continue
                 # v8.0: TCP_NODELAY 禁用 Nagle（研究: 低延迟优先于带宽）
                 try:
                     conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -1370,12 +1602,23 @@ def _client_thread(host, port=DEFAULT_PORT):
         except Exception:
             pass
         # v9.16: 生成 client nonce（握手密钥交换——研究: HKDF RFC 5869）
-        global _my_nonce, _peer_nonce
+        global _my_nonce, _peer_nonce, _pending_hello_password
         _my_nonce = _gen_nonce()
         _peer_nonce = b""
-        _send_json(sock, {"type": "hello", "name": player_name, "password": room_password,
-                          "proto_version": PROTO_VERSION,
-                          "client_nonce": _my_nonce.decode("utf-8")}, prio=0)
+        _pending_hello_password = room_password
+        role = 3 if (cfg and cfg.get("spectator")) else 2
+        room_code = str(cfg.get("room_code", "")) if cfg else ""
+        hello_msg = {
+            "type": "hello",
+            "name": player_name,
+            "password": room_password,
+            "proto_version": PROTO_VERSION,
+            "client_nonce": _my_nonce.decode("utf-8"),
+            "role": role,
+        }
+        if room_code:
+            hello_msg["room_code"] = room_code
+        _send_json(sock, hello_msg, prio=0)
         # 同主机侧：连接后确保 alarm（防止 auto-apply 主菜单注册失败后没人处理消息）
         _ensure_alarm()
         _recv_loop(sock, is_client=True)
@@ -1402,7 +1645,7 @@ def _client_thread(host, port=DEFAULT_PORT):
 
 @sims4.commands.Command('mp_host', command_type=sims4.commands.CommandType.Live)
 def mp_host(port=None, visibility="public", _connection=None):
-    global _network_thread, _is_host, _host_port
+    global _network_thread, _is_host, _host_port, _my_player_id
     _log("mp_host called: port={} visibility={}".format(port, visibility))
     output = sims4.commands.CheatOutput(_connection)
     try:
@@ -1620,7 +1863,7 @@ def _apply_launcher_config():
 
     返回: (bool ok, str desc)
     """
-    global _network_thread, _host_port  # ⚠️ 必须声明！否则赋值被当局部变量 → referenced before assignment
+    global _network_thread, _host_port, _is_host, _my_player_id
     cfg = _load_launcher_config()
     if not cfg:
         return False, "无启动器配置 (mp_launcher_config.json)"
@@ -1698,7 +1941,8 @@ def _apply_launcher_config():
     if cfg.get("auto_sync", True):
         def _delayed_sync():
             for _ in range(150):
-                if _client_socket is not None and _network_thread is not None and _network_thread.is_alive():
+                sock_ok = (_server_socket is not None) if _is_host else (_client_socket is not None)
+                if sock_ok and _network_thread is not None and _network_thread.is_alive():
                     break
                 time.sleep(1.0)
             else:

@@ -37,32 +37,39 @@ def pyc_text(path):
         raw = f.read()
     return raw.decode("latin-1")
 
+HAS_PYC = os.path.isdir(PY) or os.environ.get("SIMS4_REQUIRE_PYC") == "1"
+
 # ============ A: services 模块函数名 ============
 print('[A] services/__init__.pyc 函数名校验')
-svc_path = os.path.join(PY, "simulation", "services", "__init__.pyc")
-check('services/__init__.pyc 存在', os.path.exists(svc_path))
-if os.path.exists(svc_path):
-    svc = pyc_text(svc_path)
-    for fn in ["game_clock_service", "client_manager", "sim_info_manager",
-               "active_household", "current_zone", "current_zone_id", "object_manager"]:
-        check('services.{} 存在'.format(fn), fn in svc)
+if HAS_PYC:
+    svc_path = os.path.join(PY, "simulation", "services", "__init__.pyc")
+    check('services/__init__.pyc 存在', os.path.exists(svc_path))
+    if os.path.exists(svc_path):
+        svc = pyc_text(svc_path)
+        for fn in ["game_clock_service", "client_manager", "sim_info_manager",
+                   "active_household", "current_zone", "current_zone_id", "object_manager"]:
+            check('services.{} 存在'.format(fn), fn in svc)
 
 # ============ B: clock 模块 ============
 print('[B] clock.pyc 类/方法校验')
-clock_path = os.path.join(PY, "simulation", "clock.pyc")
-check('clock.pyc 存在', os.path.exists(clock_path))
-if os.path.exists(clock_path):
-    clk = pyc_text(clock_path)
-    for name in ["GameClock", "ClockSpeedMode", "set_clock_speed"]:
-        check('clock.{} 存在'.format(name), name in clk)
+if HAS_PYC:
+    clock_path = os.path.join(PY, "simulation", "clock.pyc")
+    check('clock.pyc 存在', os.path.exists(clock_path))
+    if os.path.exists(clock_path):
+        clk = pyc_text(clock_path)
+        for name in ["GameClock", "ClockSpeedMode", "set_clock_speed"]:
+            check('clock.{} 存在'.format(name), name in clk)
 
 # ============ C: sims4 包无 services 子模块 ============
 print('[C] sims4 包不存在 services 子模块')
-sims4_dir = os.path.join(PY, "core", "sims4")
-check('sims4 目录存在', os.path.isdir(sims4_dir))
-if os.path.isdir(sims4_dir):
-    bad = [f for f in os.listdir(sims4_dir) if f.startswith("services")]
-    check('sims4/ 下无 services*', not bad, "found: {}".format(bad))
+if HAS_PYC:
+    sims4_dir = os.path.join(PY, "core", "sims4")
+    check('sims4 目录存在', os.path.isdir(sims4_dir))
+    if os.path.isdir(sims4_dir):
+        bad = [f for f in os.listdir(sims4_dir) if f.startswith("services")]
+        check('sims4/ 下无 services*', not bad, "found: {}".format(bad))
+else:
+    print('  (未检测到 python/ 反编译目录，跳过二进制 .pyc 校验，仅执行 [D] 源码静态扫描)')
 
 # ============ D: mod 源码静态扫描 ============
 print('[D] mod 源码禁止使用不存在的 API')
@@ -86,27 +93,28 @@ check('静态扫描完成（违规项已列）', True)
 
 # ============ B2: 位置/心情/交互 API（v9.22.1 扩展）============
 print('[B2] math/sim_info/sim API 校验（位置/心情/交互同步依赖）')
-math_path = os.path.join(PY, "core", "sims4", "math.pyc")
-check('sims4/math.pyc 存在', os.path.exists(math_path))
-if os.path.exists(math_path):
-    mt = pyc_text(math_path)
-    for name in ["Vector3", "Quaternion", "Location", "clone"]:
-        check('sims4.math.{} 存在'.format(name), name in mt)
-si_path = os.path.join(PY, "simulation", "sims", "sim_info.pyc")
-check('sim_info.pyc 存在', os.path.exists(si_path))
-if os.path.exists(si_path):
-    si = pyc_text(si_path)
-    for name in ["get_mood", "get_mood_intensity", "current_mood",
-                 "inventory_component", "relationship_tracker",
-                 "commodity_tracker", "statistic_tracker",
-                 "send_travel_switch_to_zone_op"]:
-        check('sim_info.{} 存在'.format(name), name in si)
-sim_path = os.path.join(PY, "simulation", "sims", "sim.pyc")
-check('sim.pyc 存在', os.path.exists(sim_path))
-if os.path.exists(sim_path):
-    sm = pyc_text(sim_path)
-    for name in ["add_buff", "si_state"]:
-        check('sim.{} 存在'.format(name), name in sm)
+if HAS_PYC:
+    math_path = os.path.join(PY, "core", "sims4", "math.pyc")
+    check('sims4/math.pyc 存在', os.path.exists(math_path))
+    if os.path.exists(math_path):
+        mt = pyc_text(math_path)
+        for name in ["Vector3", "Quaternion", "Location", "clone"]:
+            check('sims4.math.{} 存在'.format(name), name in mt)
+    si_path = os.path.join(PY, "simulation", "sims", "sim_info.pyc")
+    check('sim_info.pyc 存在', os.path.exists(si_path))
+    if os.path.exists(si_path):
+        si = pyc_text(si_path)
+        for name in ["get_mood", "get_mood_intensity", "current_mood",
+                     "inventory_component", "relationship_tracker",
+                     "commodity_tracker", "statistic_tracker",
+                     "send_travel_switch_to_zone_op"]:
+            check('sim_info.{} 存在'.format(name), name in si)
+    sim_path = os.path.join(PY, "simulation", "sims", "sim.pyc")
+    check('sim.pyc 存在', os.path.exists(sim_path))
+    if os.path.exists(sim_path):
+        sm = pyc_text(sim_path)
+        for name in ["add_buff", "si_state"]:
+            check('sim.{} 存在'.format(name), name in sm)
 
 # ============ 结果 ============
 print()

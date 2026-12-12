@@ -64,10 +64,13 @@ def _broadcast_funds():
         pass
 
 
-def process_message(data):
+def process_message(data, sender_pid=None):
     """处理金钱同步消息（客机应用资金）"""
     try:
         if data.get("type") != "money_sync":
+            return
+        if network is not None and not network._is_host and sender_pid not in (None, 0):
+            network._log("money_sync from non-host pid={}, dropped".format(sender_pid))
             return
         funds = data.get("funds")
         if funds is None:

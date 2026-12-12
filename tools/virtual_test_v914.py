@@ -28,6 +28,7 @@ sys.modules['autonomy.settings'] = type('settings', (), {})
 sys.modules['sims4.resources'] = type('resources', (), {})
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+os.environ["SIMSYNC_ALLOW_SELF"] = "1"
 from multimod import network
 
 pc = fc = 0
@@ -42,6 +43,7 @@ def check(name, cond, note=""):
 network._log = lambda msg: None
 network._notify = lambda msg: None
 network._ensure_alarm = lambda: None
+_ORIG_SEND_JSON = network._send_json
 
 from multimod import lobby
 class Net:
@@ -186,39 +188,38 @@ check('RTT 低 → 默认间隔', adaptive == 0.5)
 print()
 print('[E] 真实 TCP ping/pong 闭环')
 TEST_PORT = 19414
+lobby.network = network
+network._send_json = _ORIG_SEND_JSON
 network._is_host = True
 network._my_player_id = 0
 network._clients.clear()  # 清理前面测试的残留 FakeSock
+network._hmac_keys.clear()
+network._conn_nonces.clear()
 net_thread = threading.Thread(target=network._server_thread, args=(TEST_PORT,), daemon=True)
 net_thread.start()
 time.sleep(1.0)
 network._is_host = False
 cli_thread = threading.Thread(target=network._client_thread, args=('127.0.0.1', TEST_PORT), daemon=True)
 cli_thread.start()
-time.sleep(1.5)
+time.sleep(1.2)
 ok_conn = network._client_socket is not None
 check('client 连接成功', ok_conn)
 
 if ok_conn:
-    # host 发 ping（真实 _broadcast → client 收到 → 回 pong → host 算 RTT）
-    # 恢复真实发送（client 回 pong 需要真发到 socket）
-    def _real_send(sock, payload):
-        # v9.15: 12 字节头（8长度+4CRC）匹配新帧协议
-        import pickle
-        from struct import pack
-        import binascii
-        data = pickle.dumps(payload)
-        crc = binascii.crc32(data) & 0xffffffff
-        sock.sendall(pack('>QI', len(data), crc) + b'\x00' * 32)
-        sock.sendall(data)
-        return True
-    network._send_json = _real_send
+    # 完成 hello -> welcome 双向握手
+    network._is_host = True
+    network._process_incoming()
+    time.sleep(0.3)
+    network._is_host = False
+    network._process_incoming()
+    time.sleep(0.2)
+    # host 发 ping（使用真实 _send_json 以匹配已交换的 HMAC 会话密钥）
+    network._send_json = _ORIG_SEND_JSON
     network._is_host = True
     network._rtt_samples = []
     net_ts = time.time()
-    # 直接真实发送给 client（_broadcast 是 mock，绕过）
     for _pid, (_sock, _addr) in list(network._clients.items()):
-        _real_send(_sock, {"type": "ping", "ts": net_ts})
+        _ORIG_SEND_JSON(_sock, {"type": "ping", "ts": net_ts})
     time.sleep(0.3)
     # client 视角消费 ping → 回 pong（真实发送给 host）
     network._is_host = False

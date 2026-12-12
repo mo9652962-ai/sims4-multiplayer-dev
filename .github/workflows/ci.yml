@@ -1,0 +1,32 @@
+name: SimSync CI
+
+on:
+  push:
+    branches: [ main, "feat/**" ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  virtual-tests:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Syntax and bytecode compile check
+        run: |
+          python -m py_compile room_protocol.py launcher.py docs/v10_data_structures.py
+          python -c "import glob, py_compile; [py_compile.compile(p, doraise=True) for p in glob.glob('src/multimod/*.py') + glob.glob('tools/*.py')]"
+
+      - name: Run v10 data structure self-tests
+        run: python docs/v10_data_structures.py
+
+      - name: Run all virtual regression tests
+        env:
+          SIMSYNC_ALLOW_SELF: "1"
+        run: python tools/run_all_virtual_tests.py

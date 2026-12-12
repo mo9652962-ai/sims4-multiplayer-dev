@@ -155,6 +155,8 @@ def _get_household_sims():
 _sync_running = False
 _last_broadcast_pos = None
 _pos_seq = 0  # v7.0: 位置广播序号（丢包检测）
+_pos_frame_count = 0  # N-9 / v9.80: 帧计数，每 150 帧强制发绝对坐标重同步
+_POS_RESYNC_EVERY = 150
 _delta_base = {}  # v8.1: delta 压缩基准（sim_id → 绝对坐标）
 
 
@@ -169,9 +171,10 @@ def reset_pos_baseline(reason=""):
 
     在「有新成员加入」「本机重连成功」时调用即可让下一包重新建立基准。
     """
-    global _last_broadcast_pos, _pos_seq, _delta_base
+    global _last_broadcast_pos, _pos_seq, _delta_base, _pos_frame_count
     _last_broadcast_pos = None
     _pos_seq = 0
+    _pos_frame_count = 0
     _delta_base = {}
     try:
         network._log("sync: pos baseline reset ({})".format(reason or "manual"))
@@ -282,7 +285,10 @@ def _sync_loop():
                 pass
             sim_id = _get_my_sim_id()
             sim = _get_active_sim()
-            if sim is not None and sim_id is not None and network._client_socket is not None:
+            can_send = (network._is_host and len(network._clients) > 0) or (
+                not network._is_host and network._client_socket is not None
+            )
+            if sim is not None and sim_id is not None and can_send:
                 pos = _get_sim_position(sim)
                 if pos is not None:
                     pos_list = [pos.x, pos.y, pos.z]
@@ -301,9 +307,11 @@ def _sync_loop():
                         or abs(pos_list[1] - _last_broadcast_pos[1]) > POS_THRESHOLD
                         or abs(pos_list[2] - _last_broadcast_pos[2]) > POS_THRESHOLD
                     ):
-                        global _pos_seq
+                        global _pos_seq, _pos_frame_count
                         _pos_seq += 1
-                        if _last_broadcast_pos is not None and _pos_seq > 1:
+                        _pos_frame_count += 1
+                        force_abs = (_pos_frame_count % _POS_RESYNC_EVERY == 0)
+                        if _last_broadcast_pos is not None and _pos_seq > 1 and not force_abs:
                             # delta 模式: 只发变化量（接收端累加恢复绝对值）
                             # v9.12: 位置量化（研究: Gaffer 4096 values/meter）——
                             # delta 值 ×100 取整（0.01m 精度），省带宽且不损失可见精度
@@ -317,7 +325,7 @@ def _sync_loop():
                                 "seq": _pos_seq,
                             }
                         else:
-                            # 首包/重连后: 发绝对值（接收端建立基准）
+                            # 首包 / 重连后 / N-9 每 150 帧周期重同步: 发绝对值
                             payload = {
                                 "type": "sim_pos",
                                 "sim_id": sim_id,
@@ -326,7 +334,7 @@ def _sync_loop():
                                 "seq": _pos_seq,
                             }
                         # M3d: 多客户端用广播；客户端模式发对端
-                        # v9.15: 位置=低优消息（prio=2，可批处理合并）
+                        # v9.15/v9.80: 位置=低优消息（prio=2，可批处理合并）
                         if network._is_host:
                             network._broadcast(payload)
                         else:
@@ -437,7 +445,13 @@ def mp_sync(_connection=None):
         _sync_running = False
         _out("位置同步已停止")
         return
-    if network._client_socket is None:
+    connected = (
+        network._is_host and (
+            network._server_socket is not None
+            or (network._network_thread is not None and network._network_thread.is_alive())
+        )
+    ) or (not network._is_host and network._client_socket is not None)
+    if not connected:
         _out("未连接! 先 mp_host 或 mp_join")
         return
     _sync_running = True
