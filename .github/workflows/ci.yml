@@ -9,6 +9,9 @@ on:
 jobs:
   virtual-tests:
     runs-on: windows-latest
+    env:
+      # Keep Chinese logs and captured test subprocess output in UTF-8 on Windows.
+      PYTHONUTF8: "1"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
